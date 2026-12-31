@@ -1,0 +1,50 @@
+/// Unit tests for `DisplaySplit` validation, geometry partitioning, and virtual ID helpers.
+namespace spaceman
+
+test "display_split validates bounds" {
+    let ok = try DisplaySplit.new(.Horizontal, [1u8, 2u8, 1u8], 2u8)
+    assert ok is .Ok(_)
+    if ok is .Ok(split) {
+        assert split.count() == 3
+        assert split.weight(0) == 1u8
+        assert split.weight(1) == 2u8
+        assert split.weight(2) == 1u8
+        assert split.weight(3) == 0u8
+        assert split.main_slice() == 2u8
+        assert split.format_ratio() == "1:2:1"
+        assert split.format_toml_weights() == "[1, 2, 1]"
+    }
+
+    assert (try DisplaySplit.new(.Horizontal, [1u8], 1u8)) is .Err(_)
+    assert (try DisplaySplit.new(.Horizontal, [1u8, 1u8, 1u8, 1u8, 1u8], 1u8)) is .Err(_)
+    assert (try DisplaySplit.new(.Horizontal, [0u8, 1u8], 1u8)) is .Err(_)
+    assert (try DisplaySplit.new(.Horizontal, [1u8, 101u8], 1u8)) is .Err(_)
+    assert (try DisplaySplit.new(.Horizontal, [1u8, 1u8], 0u8)) is .Err(_)
+    assert (try DisplaySplit.new(.Horizontal, [1u8, 1u8], 3u8)) is .Err(_)
+}
+
+test "display_split partitions ultrawide exact" {
+    let frame = Rect.new(0, 25, 5120, 1415)
+    let split = DisplaySplit.ultrawide()
+    let slices = split.partition(frame)
+    assert slices.len() == 3
+    assert slices[0] == Rect.new(0, 25, 1280, 1415)
+    assert slices[1] == Rect.new(1280, 25, 2560, 1415)
+    assert slices[2] == Rect.new(3840, 25, 1280, 1415)
+    assert split.fits(frame)
+
+    let tiny = Rect.new(0, 0, 900, 800)
+    assert !split.fits(tiny)
+}
+
+test "display_split virtual id roundtrip" {
+    let physical = "37D8832A-2D66-02CA-B9F7-8F30A301B230"
+    let virt = DisplaySplit.virtual_id(physical, 2u8)
+    assert virt == "37D8832A-2D66-02CA-B9F7-8F30A301B230#2"
+    assert DisplaySplit.is_virtual_id(virt)
+    assert !DisplaySplit.is_virtual_id(physical)
+    assert DisplaySplit.physical_id(virt) == physical
+    assert DisplaySplit.physical_id(physical) == physical
+    assert DisplaySplit.virtual_name("Dell U4025QW", 2u8) == "Dell U4025QW (2)"
+    assert DisplaySplit.virtual_name("  ", 1u8) == "Display (1)"
+}

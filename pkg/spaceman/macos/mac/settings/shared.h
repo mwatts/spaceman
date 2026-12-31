@@ -234,6 +234,27 @@ typedef struct SmSettingsSliderRange {
 @property(nonatomic, assign) int32_t height;
 @end
 
+@interface SmSettingsPhysicalSlice : NSObject
+@property(nonatomic, assign) uint8_t weight;
+@property(nonatomic, assign) uint8_t layoutOverride;
+@property(nonatomic, assign) uint8_t effectiveLayout;
+@end
+
+@interface SmSettingsPhysicalDisplay : NSObject
+@property(nonatomic, copy) NSString *displayId;
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic, assign) int32_t width;
+@property(nonatomic, assign) int32_t height;
+@property(nonatomic, assign) BOOL isMain;
+@property(nonatomic, assign) BOOL isBuiltin;
+@property(nonatomic, assign) uint8_t layoutOverride;
+@property(nonatomic, assign) uint8_t effectiveLayout;
+@property(nonatomic, assign) BOOL hasSplit;
+@property(nonatomic, assign) uint8_t splitAxis;
+@property(nonatomic, assign) uint8_t splitMain;
+@property(nonatomic, copy) NSArray<SmSettingsPhysicalSlice *> *slices;
+@end
+
 @interface SmSettingsWorkspace : NSObject
 @property(nonatomic, assign) uint8_t raw;
 @property(nonatomic, copy) NSString *label;
@@ -361,6 +382,7 @@ typedef struct SmSettingsSliderRange {
 @property(nonatomic, copy) NSArray<SmSettingsDefaultFloat *> *defaultFloats;
 @property(nonatomic, copy) NSArray<SmSettingsShortcut *> *shortcuts;
 @property(nonatomic, copy) NSArray<SmSettingsLab *> *labs;
+@property(nonatomic, copy) NSArray<SmSettingsPhysicalDisplay *> *physicalDisplays;
 @property(nonatomic, strong) SmSettingsActivity *activity;
 
 - (BOOL)hasFlag0:(uint8_t)mask;

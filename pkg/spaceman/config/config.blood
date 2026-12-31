@@ -93,6 +93,8 @@ pub struct Config {
     priv launch_bundles: Vec<str>
     priv workspace_order: Vec<spaceman.WorkspaceId>
     priv display_gaps: std.BTreeMap<spaceman.DisplaySelector, spaceman.Spacing.Gaps>
+    priv display_layouts: std.BTreeMap<spaceman.DisplaySelector, spaceman.LayoutMode>
+    priv display_splits: std.BTreeMap<spaceman.DisplaySelector, spaceman.DisplaySplit>
     priv shortcuts: spaceman.Shortcuts
 }
 
@@ -106,6 +108,8 @@ pub fn Config.default() -> Config {
         launch_bundles: []
         workspace_order: []
         display_gaps: std.BTreeMap.new()
+        display_layouts: std.BTreeMap.new()
+        display_splits: std.BTreeMap.new()
         shortcuts: spaceman.Shortcuts.default()
     }
 }
@@ -166,7 +170,16 @@ priv struct RawSettings {
     priv single_window_max_height: i64 = 0
     priv workspace_order: Vec<spaceman.WorkspaceId> = []
     priv gaps: RawGaps = RawGaps {}
-    priv displays: Vec<(str, RawGaps)> = []
+    priv displays: Vec<(str, RawDisplaySettings)> = []
+}
+
+/// `[settings.displays.<selector>]`, decoded wide before range validation.
+priv struct RawDisplaySettings {
+    priv gaps: RawGaps = RawGaps {}
+    priv layout: Option<spaceman.LayoutMode> = .None
+    priv splits: Option<Vec<i64>> = .None
+    priv split_axis: Option<spaceman.Axis> = .None
+    priv split_main: Option<i64> = .None
 }
 
 /// `[settings.gaps]`, read wide so out-of-range values get a clear message.
@@ -319,12 +332,14 @@ priv fn RawGaps.from_toml(value: toml.Value, prefix: str) -> RawGaps fails { Err
     gaps
 }
 
-priv fn decode_toml_display_gaps(value: toml.Value) -> Vec<(str, RawGaps)> fails { Error } {
+priv fn decode_toml_display_settings(
+    value: toml.Value,
+) -> Vec<(str, RawDisplaySettings)> fails { Error } {
     let .Table(entries) = value else {
         let kind = config_toml_kind(value)
         fail Error { kind: .Invalid, message: "invalid type for `settings.displays`: expected a table, got $kind" }
     }
-    let out = Vec.with_capacity<(str, RawGaps)>(entries.len())
+    let out = Vec.with_capacity<(str, RawDisplaySettings)>(entries.len())
     for entry in entries {
         let selector = entry.key
         if spaceman.trimmed_unicode(selector).is_empty() {
@@ -337,16 +352,51 @@ priv fn decode_toml_display_gaps(value: toml.Value) -> Vec<(str, RawGaps)> fails
                 message: "invalid type for `settings.displays.$selector`: expected a table, got $kind"
             }
         }
-        let gaps = RawGaps {}
+        let display = RawDisplaySettings {}
         for field in fields {
             let key = field.key
             if key == "gaps" {
-                gaps = RawGaps.from_toml(field.value, "settings.displays.$selector.gaps")?
+                display.gaps = RawGaps.from_toml(field.value, "settings.displays.$selector.gaps")?
+            } else if key == "layout" {
+                display.layout = .Some(decode_toml_choice(
+                    field.value,
+                    "settings.displays.$selector.layout",
+                    "`dwindle` or `columns`",
+                    { text => spaceman.LayoutMode.parse(text) },
+                )?)
+            } else if key == "splits" {
+                let .Array(items) = field.value else {
+                    let kind = config_toml_kind(field.value)
+                    fail Error {
+                        kind: .Invalid
+                        message: "invalid type for `settings.displays.$selector.splits`: expected an array, got $kind"
+                    }
+                }
+                let weights = Vec.with_capacity<i64>(items.len())
+                for item in items {
+                    weights.push(decode_toml_i64(item, "settings.displays.$selector.splits")?)
+                }
+                display.splits = .Some(move weights)
+            } else if key == "split_axis" {
+                display.split_axis = .Some(decode_toml_choice(
+                    field.value,
+                    "settings.displays.$selector.split_axis",
+                    "`horizontal` or `vertical`",
+                    { text => spaceman.Axis.parse(text) },
+                )?)
+            } else if key == "split_main" {
+                display.split_main = .Some(decode_toml_i64(
+                    field.value,
+                    "settings.displays.$selector.split_main",
+                )?)
             } else {
-                fail Error { kind: .Invalid, message: "unknown field `$key`, expected `gaps`" }
+                fail Error {
+                    kind: .Invalid
+                    message: "unknown field `$key`, expected one of `gaps`, `layout`, `splits`, `split_axis`, `split_main`"
+                }
             }
         }
-        out.push((selector.clone(), move gaps))
+        out.push((selector.clone(), move display))
     }
     out
 }
@@ -446,7 +496,7 @@ priv fn RawSettings.from_toml(value: toml.Value) -> RawSettings fails { Error } 
         } else if key == "gaps" {
             settings.gaps = RawGaps.from_toml(entry.value, "settings.gaps")?
         } else if key == "displays" {
-            settings.displays = decode_toml_display_gaps(entry.value)?
+            settings.displays = decode_toml_display_settings(entry.value)?
         } else {
             fail Error { kind: .Invalid, message: "unknown field `$key`, expected one of `hud`, `hud_style`, `hud_position`, `layout`, `update_channel`, `mouse_follows_focus`, `trackpad_swipe`, `trackpad_swipe_fingers`, `trackpad_swipe_threshold`, `trackpad_swipe_suppress_scroll`, `menu_bar_icon`, `pause_on_builtin_display`, `per_display_workspaces`, `float_new_windows`, `single_window_max_width`, `single_window_max_height`, `workspace_order`, `gaps`, `displays`" }
         }
@@ -532,18 +582,94 @@ priv fn RawGaps.to_gaps(raw: RawGaps, prefix: str) -> spaceman.Spacing.Gaps fail
     }
 }
 
-priv fn RawSettings.display_gaps(
-    raw: RawSettings,
-) -> std.BTreeMap<spaceman.DisplaySelector, spaceman.Spacing.Gaps> fails { Error } {
-    let out = std.BTreeMap.new<spaceman.DisplaySelector, spaceman.Spacing.Gaps>()
-    for entry in raw.displays {
-        let selector = entry.0
-        let gaps = entry.1.to_gaps("settings.displays.$selector.gaps")?
-        if !gaps.is_empty() {
-            out.insert(spaceman.DisplaySelector.parse(selector), gaps)
+priv fn RawDisplaySettings.to_split(
+    raw: RawDisplaySettings,
+    selector: str,
+) -> Option<spaceman.DisplaySplit> fails { Error } {
+    let .Some(raw_weights) = raw.splits else {
+        if raw.split_axis.is_some() {
+            fail Error {
+                kind: .Invalid
+                message: "settings.displays.$selector.split_axis requires splits"
+            }
+        }
+        if raw.split_main.is_some() {
+            fail Error {
+                kind: .Invalid
+                message: "settings.displays.$selector.split_main requires splits"
+            }
+        }
+        return .None
+    }
+    if spaceman.DisplaySplit.is_virtual_id(selector) {
+        fail Error {
+            kind: .Invalid
+            message: "settings.displays.$selector cannot split a virtual display"
         }
     }
-    out
+    if raw_weights.len() < spaceman.DISPLAY_SPLIT_MIN_COUNT
+        || raw_weights.len() > spaceman.DISPLAY_SPLIT_MAX_COUNT
+    {
+        let count = raw_weights.len()
+        fail Error {
+            kind: .Invalid
+            message: "settings.displays.$selector.splits must contain between 2 and 4 weights, got $count"
+        }
+    }
+    let weights = Vec.with_capacity<u8>(raw_weights.len())
+    for weight in raw_weights {
+        if weight < spaceman.DISPLAY_SPLIT_MIN_WEIGHT.to_i64()
+            || weight > spaceman.DISPLAY_SPLIT_MAX_WEIGHT.to_i64()
+        {
+            fail Error {
+                kind: .Invalid
+                message: "settings.displays.$selector.splits weights must be between 1 and 100, got $weight"
+            }
+        }
+        weights.push(weight.to_u8())
+    }
+    let count = weights.len().to_i64()
+    let main_raw = raw.split_main ?? 1i64
+    if main_raw < 1i64 || main_raw > count {
+        fail Error {
+            kind: .Invalid
+            message: "settings.displays.$selector.split_main must be between 1 and $count, got $main_raw"
+        }
+    }
+    let axis = raw.split_axis ?? spaceman.Axis.Horizontal
+    let split = try {
+        spaceman.DisplaySplit.new(axis, weights.view_of(), main_raw.to_u8())?
+    } catch {
+        spaceman.DisplaySplit.Error { message } => fail Error { kind: .Invalid, message }
+    }
+    .Some(split)
+}
+
+priv fn RawSettings.display_overrides(
+    raw: RawSettings,
+) -> (
+    std.BTreeMap<spaceman.DisplaySelector, spaceman.Spacing.Gaps>,
+    std.BTreeMap<spaceman.DisplaySelector, spaceman.LayoutMode>,
+    std.BTreeMap<spaceman.DisplaySelector, spaceman.DisplaySplit>,
+) fails { Error } {
+    let gaps_out = std.BTreeMap.new<spaceman.DisplaySelector, spaceman.Spacing.Gaps>()
+    let layouts_out = std.BTreeMap.new<spaceman.DisplaySelector, spaceman.LayoutMode>()
+    let splits_out = std.BTreeMap.new<spaceman.DisplaySelector, spaceman.DisplaySplit>()
+    for entry in raw.displays {
+        let selector = entry.0
+        let parsed_selector = spaceman.DisplaySelector.parse(selector)
+        let gaps = entry.1.gaps.to_gaps("settings.displays.$selector.gaps")?
+        if !gaps.is_empty() {
+            gaps_out.insert(parsed_selector.clone(), gaps)
+        }
+        if entry.1.layout is .Some(mode) {
+            layouts_out.insert(parsed_selector.clone(), mode)
+        }
+        if entry.1.to_split(selector)? is .Some(split) {
+            splits_out.insert(parsed_selector, split)
+        }
+    }
+    (move gaps_out, move layouts_out, move splits_out)
 }
 
 priv fn RawSettings.swipe_fingers(
@@ -927,7 +1053,7 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
     let swipe_fingers = raw.settings.swipe_fingers(legacy_fingers)?
     let swipe_threshold = raw.settings.swipe_threshold()?
     let spacing = raw.settings.spacing()?
-    let display_gaps = raw.settings.display_gaps()?
+    let (display_gaps, display_layouts, display_splits) = raw.settings.display_overrides()?
     Config {
         settings: AppSettings {
             hud: raw.settings.hud
@@ -954,6 +1080,8 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
         launch_bundles: move launch_bundles
         workspace_order: move raw.settings.workspace_order
         display_gaps: move display_gaps
+        display_layouts: move display_layouts
+        display_splits: move display_splits
         shortcuts: move shortcuts
     }
 }
@@ -1120,6 +1248,46 @@ pub fn Config.display_gaps_for(
     selector: spaceman.DisplaySelector,
 ) -> Option<spaceman.Spacing.Gaps> {
     config.display_gaps.get_cloned(selector)
+}
+
+/// Whether any `[settings.displays.<selector>] layout` override is configured.
+pub fn Config.has_display_layouts(config: Config) -> bool {
+    !config.display_layouts.is_empty()
+}
+
+/// Per-display layout overrides keyed by parsed `DisplaySelector`.
+pub fn Config.display_layouts(
+    config: Config,
+) -> view std.BTreeMap<spaceman.DisplaySelector, spaceman.LayoutMode> {
+    config.display_layouts
+}
+
+/// The configured layout override for `selector`, if any.
+pub fn Config.display_layout_for(
+    config: Config,
+    selector: spaceman.DisplaySelector,
+) -> Option<spaceman.LayoutMode> {
+    config.display_layouts.get_cloned(selector)
+}
+
+/// Whether any `[settings.displays.<selector>] splits` virtual monitor rule is configured.
+pub fn Config.has_display_splits(config: Config) -> bool {
+    !config.display_splits.is_empty()
+}
+
+/// Per-display virtual monitor splits keyed by parsed `DisplaySelector`.
+pub fn Config.display_splits(
+    config: Config,
+) -> view std.BTreeMap<spaceman.DisplaySelector, spaceman.DisplaySplit> {
+    config.display_splits
+}
+
+/// The configured virtual split for `selector`, if any.
+pub fn Config.display_split_for(
+    config: Config,
+    selector: spaceman.DisplaySelector,
+) -> Option<spaceman.DisplaySplit> {
+    config.display_splits.get_cloned(selector)
 }
 
 priv fn Config.matching_rule_index(

@@ -146,7 +146,11 @@ priv fn PerDisplayRollback.rehome_pool(
     pool: u64,
     main_output: Option<spaceman.Rect>,
 ) needs { Backend } {
-    let moved = runtime.workspaces.rehome_pool_to_main(pool, runtime.config.layout())
+    let main_layout = match main_output {
+        .Some(frame) => layout_for_output(runtime, frame)
+        .None => runtime.config.layout()
+    }
+    let moved = runtime.workspaces.rehome_pool_to_main(pool, main_layout)
     let empty_displays: Vec<spaceman.Rect> = []
     for (window, source, target) in moved {
         clear_relocation_evidence(mut runtime, source, target, window)

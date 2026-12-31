@@ -155,7 +155,7 @@ priv fn claim_and_sync_ghost_stage(
     }
 
     let anchor = insertion_anchor(runtime, workspace)
-    let mode = runtime.config.layout()
+    let mode = layout_for_workspace(runtime, workspace)
     runtime.workspaces.with_engine(workspace) { engine =>
         engine.sync_ghost_slots(ghost_ids.view_of(), claims.view_of(), mode, canvas, anchor)
     }

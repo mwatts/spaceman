@@ -23,6 +23,12 @@ static bool g_sm_settings_preview_emit_suppressed = false;
 @implementation SmSettingsDisplay
 @end
 
+@implementation SmSettingsPhysicalSlice
+@end
+
+@implementation SmSettingsPhysicalDisplay
+@end
+
 @implementation SmSettingsWorkspace
 @end
 
@@ -348,6 +354,47 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
     }
     m.labs = labs;
 
+    uint16_t physCount = sm_settings_read_count(&r, &ok, (uint16_t)SM_SETTINGS_MAX_DISPLAYS);
+    NSMutableArray<SmSettingsPhysicalDisplay *> *physDisplays =
+        [[NSMutableArray alloc] initWithCapacity:physCount];
+    for (uint16_t i = 0; ok && i < physCount; i++) {
+        SmSettingsPhysicalDisplay *p = [[SmSettingsPhysicalDisplay alloc] init];
+        p.displayId = sm_read_nsstring_ok(&r, &ok);
+        p.name = sm_read_nsstring_ok(&r, &ok);
+        p.width = sm_read_i32_ok(&r, &ok);
+        p.height = sm_read_i32_ok(&r, &ok);
+        p.isMain = sm_settings_read_bool(&r, &ok);
+        p.isBuiltin = sm_settings_read_bool(&r, &ok);
+        p.layoutOverride = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_DISPLAY_LAYOUT_COLUMNS);
+        p.effectiveLayout = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_LAYOUT_COLUMNS);
+        p.hasSplit = sm_settings_read_bool(&r, &ok);
+        if (ok && p.hasSplit) {
+            p.splitAxis = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_SPLIT_VERTICAL);
+            p.splitMain = sm_read_u8_ok(&r, &ok);
+            uint8_t sliceCount = sm_read_u8_ok(&r, &ok);
+            if (sliceCount < 2u || sliceCount > 4u || p.splitMain < 1u || p.splitMain > sliceCount) {
+                ok = false;
+            }
+            NSMutableArray<SmSettingsPhysicalSlice *> *slices =
+                [[NSMutableArray alloc] initWithCapacity:ok ? sliceCount : 0u];
+            for (uint8_t j = 0; ok && j < sliceCount; j++) {
+                SmSettingsPhysicalSlice *s = [[SmSettingsPhysicalSlice alloc] init];
+                s.weight = sm_read_u8_ok(&r, &ok);
+                if (s.weight < 1u || s.weight > 100u) {
+                    ok = false;
+                }
+                s.layoutOverride = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_DISPLAY_LAYOUT_COLUMNS);
+                s.effectiveLayout = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_LAYOUT_COLUMNS);
+                [slices addObject:s];
+            }
+            p.slices = slices;
+        } else {
+            p.slices = @[];
+        }
+        [physDisplays addObject:p];
+    }
+    m.physicalDisplays = physDisplays;
+
     if (ok && (m.flags1 & SM_SETTINGS_F1_ACTIVITY_LOADED) != 0) {
         SmSettingsActivity *a = [[SmSettingsActivity alloc] init];
         a.readError = sm_read_opt_nsstring_ok(&r, &ok);
@@ -517,6 +564,7 @@ static const SmSearchSpec kSmSearchSpecs[] = {
     { 1, "max-width", "Maximum width", "Lone window", "lone single ultrawide center width cap" },
     { 1, "single-window-height", "Maximum height", "Lone window", "lone single height cap" },
     { 2, "per-display-workspaces", "Separate workspaces per display", "Workspaces", "monitor screen display per display" },
+    { 2, "virtual-displays", "Virtual displays", "Workspaces", "ultrawide split virtual monitor screen zones ratio columns dwindle" },
     { 2, "displays", "Workspace displays", "Workspaces", "assign monitor monitors display move launch apps open" },
     { 3, "rules", "Apps by workspace", "Rules", "rules route assign app workspace map" },
     { 3, "rules-floating", "Floating apps", "Rules", "float pin ignore rules floating" },

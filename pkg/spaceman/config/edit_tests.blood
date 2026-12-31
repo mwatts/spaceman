@@ -1039,3 +1039,41 @@ test "shortcut edits carry detached body comments onto replacement keys or past 
     assert attached.source.contains("# Unrelated binding.")
     assert !attached.source.contains("# Navigation actions.")
 }
+
+test "display split and layout edits preserve comments and prune empty tables" {
+    let source = "version = 1\n\n# Keep my top comment.\n[settings]\nhud = true\n"
+    let uuid: spaceman.DisplaySelector = .Preferred("37D8832A-2D66-02CA-B9F7-8F30A301B230")
+    let slice1: spaceman.DisplaySelector = .Preferred("37D8832A-2D66-02CA-B9F7-8F30A301B230#1")
+
+    let with_split = apply_edit(source, .SetDisplaySplit {
+        selector: uuid.clone()
+        split: .Some(spaceman.DisplaySplit.ultrawide())
+    })?
+    assert with_split.changed
+    assert with_split.source.contains("# Keep my top comment.")
+    assert with_split.config.display_split_for(uuid) == .Some(spaceman.DisplaySplit.ultrawide())
+
+    let with_layout = apply_edit(with_split.source, .SetDisplayLayout {
+        selector: slice1.clone()
+        mode: .Some(.Columns)
+    })?
+    assert with_layout.changed
+    assert with_layout.config.display_layout_for(slice1) == .Some(.Columns)
+    assert with_layout.config.display_split_for(uuid) == .Some(spaceman.DisplaySplit.ultrawide())
+
+    let cleared_layout = apply_edit(with_layout.source, .SetDisplayLayout {
+        selector: slice1.clone()
+        mode: .None
+    })?
+    assert cleared_layout.config.display_layout_for(slice1) == .None
+    assert cleared_layout.config.display_split_for(uuid) == .Some(spaceman.DisplaySplit.ultrawide())
+
+    let cleared_split = apply_edit(cleared_layout.source, .SetDisplaySplit {
+        selector: uuid.clone()
+        split: .None
+    })?
+    assert !cleared_split.config.has_display_splits()
+    assert cleared_split.source.contains("# Keep my top comment.")
+    assert !cleared_split.source.contains("splits")
+    assert !cleared_split.source.contains("split_main")
+}

@@ -69,7 +69,16 @@ priv fn agent_sync_focus_cues(mut agent: AppLoop) needs { LoopHost } {
         } else {
             []
         }
-        UiFocusCues { border: move border, dimmed_displays: move dimmed }
+        let dimmed_screens: Vec<spaceman.Rect> = if agent.dim_inactive_displays {
+            agent.latest_focus_cues.dimmed_screens.clone()
+        } else {
+            []
+        }
+        UiFocusCues {
+            border: move border
+            dimmed_displays: move dimmed
+            dimmed_screens: move dimmed_screens
+        }
     }
     if agent.published_focus_cues != effective {
         agent.published_focus_cues = effective.clone()

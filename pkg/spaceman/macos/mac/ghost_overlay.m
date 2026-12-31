@@ -1067,13 +1067,16 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
     double primaryHeight = sm_primary_screen_height();
 
     NSMutableSet<NSNumber *> *seenKeys = [[NSMutableSet alloc] init];
-    NSMutableSet<NSNumber *> *seenDisplays = [[NSMutableSet alloc] init];
+    NSMutableSet<NSData *> *seenDisplays = [[NSMutableSet alloc] init];
     NSScreen *driverScreen = nil;
     BOOL needsTick = NO;
 
     for (SmGhostDisplayModel *display in payload.displays) {
         if (display.slots.count == 0 || display.displayIdBytes.length == 0
             || display.screen.width <= 0 || display.screen.height <= 0) {
+            continue;
+        }
+        if ([seenDisplays containsObject:display.displayIdBytes]) {
             continue;
         }
         NSScreen *screen = sm_screen_for_uuid(
@@ -1088,11 +1091,7 @@ static SmGhostPayload *sm_ghost_decode(const uint8_t *data, size_t len) {
             continue;
         }
         CGDirectDisplayID nativeId = (CGDirectDisplayID)[(NSNumber *)rawScreenNumber unsignedIntValue];
-        NSNumber *dispKey = @(nativeId);
-        if ([seenDisplays containsObject:dispKey]) {
-            continue;
-        }
-        [seenDisplays addObject:dispKey];
+        [seenDisplays addObject:display.displayIdBytes];
         if (driverScreen == nil) {
             driverScreen = screen;
         }

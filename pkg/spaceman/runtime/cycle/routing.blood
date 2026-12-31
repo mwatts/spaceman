@@ -70,7 +70,7 @@ priv fn route_before_reconcile(
         }
         let anchor = insertion_anchor(runtime, target)
         let canvas = layout_settings(runtime, target_output).canvas()
-        let mode = runtime.config.layout()
+        let mode = layout_for_output(runtime, target_output)
         let recalled = recalled_tile(runtime, window, target)
         match move recalled {
             .Some(tile) => {
@@ -156,7 +156,7 @@ priv fn insertion_anchor(
     workspace: spaceman.WorkspaceId,
 ) -> Option<spaceman.SlotId> {
     let engine = runtime.workspaces.engine(workspace)
-    match runtime.config.layout() {
+    match layout_for_workspace(runtime, workspace) {
         .Dwindle => match engine.insertion_focus() {
             .Some(slot) => .Some(slot)
             .None => match runtime.workspaces.preferred_focus(workspace) {

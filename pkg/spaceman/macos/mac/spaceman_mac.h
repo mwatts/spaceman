@@ -388,6 +388,13 @@ extern "C" {
 #define SM_SETTINGS_LAYOUT_DWINDLE       0u
 #define SM_SETTINGS_LAYOUT_COLUMNS       1u
 
+#define SM_SETTINGS_DISPLAY_LAYOUT_DEFAULT 0u
+#define SM_SETTINGS_DISPLAY_LAYOUT_DWINDLE 1u
+#define SM_SETTINGS_DISPLAY_LAYOUT_COLUMNS 2u
+
+#define SM_SETTINGS_SPLIT_HORIZONTAL     0u
+#define SM_SETTINGS_SPLIT_VERTICAL       1u
+
 #define SM_SETTINGS_SWIPE_OFF            0u
 #define SM_SETTINGS_SWIPE_THREE          1u
 #define SM_SETTINGS_SWIPE_FOUR           2u
@@ -496,6 +503,8 @@ extern "C" {
 #define SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH  40u /* str sha256 (displayed switch offer digest) */
 #define SM_SETTINGS_CMD_RUN_SETUP              41u /* (none) */
 #define SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY 42u /* u8 option_key (0=Both,1=Left,2=Right) */
+#define SM_SETTINGS_CMD_SET_DISPLAY_SPLIT       43u /* str selector, u8 on (0/1), [u8 axis, u8 main_slice, u8 count, u8 weights[count]] */
+#define SM_SETTINGS_CMD_SET_DISPLAY_LAYOUT      44u /* str selector, u8 mode (0=Default,1=Dwindle,2=Columns) */
 
 /* `SM_WIRE_ONBOARDING` conflict kinds and live-only sound cues. */
 #define SM_ONBOARDING_CONFLICT_STAGE_MANAGER   0u

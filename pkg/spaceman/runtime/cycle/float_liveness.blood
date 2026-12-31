@@ -240,7 +240,7 @@ priv fn forget_exited_apps_on_hidden_workspaces(
             let any_still_parked =
                 windows.any { window => park_table_contains(runtime.parked, window) }
             if !any_still_parked {
-                let layout = runtime.config.layout()
+                let layout = layout_for_workspace(runtime, workspace)
                 let _ = runtime.workspaces.forget_app_with(workspace, app, layout, canvas)
                 for window in windows {
                     forget_window(mut runtime, workspace, window)

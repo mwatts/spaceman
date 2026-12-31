@@ -211,6 +211,7 @@ static void hud_draw_icon(CGContextRef ctx, NSString *bundle, CGRect r, CGFloat 
     uint8_t slot;
     uint8_t action;
     NSData *displayId;
+    SmRect screen;
     BOOL shown;
     BOOL fresh;
     BOOL portrait;
@@ -308,6 +309,7 @@ static SmHudPanelUpdate *hud_parse_panel(SmReader *r, bool *ok) {
     } else {
         *ok = false;
     }
+    u->screen = sm_read_rect_ok(r, ok);
     u->shown = sm_read_u8_ok(r, ok) != 0;
     u->fresh = sm_read_u8_ok(r, ok) != 0;
     u->portrait = sm_read_u8_ok(r, ok) != 0;
@@ -1547,6 +1549,7 @@ static void hud_cancel_menu_for_slot(uint8_t slot);
     SmDisplayLinkDriver *driver;
     SmHitRegionTracker *tracker;
     NSData *displayId;
+    SmRect customScreen;
     BOOL ordered;
     BOOL primed;
     BOOL hovered;
@@ -1697,9 +1700,13 @@ static void hud_cancel_menu_for_slot(uint8_t slot);
         return NO;
     }
     NSRect sf = screen.frame;
+    if (!isToast && customScreen.width > 0 && customScreen.height > 0) {
+        sf = NSRectFromCGRect(sm_appkit_from_rect(customScreen, sm_primary_screen_height()));
+    }
+    CGFloat panelW = isToast ? HUD_PANEL_W : fmin(HUD_PANEL_W, fmax(sf.size.width, 200.0));
     CGFloat margin = HUD_PANEL_MARGIN;
     CGFloat y = g_hud_position == SM_HUD_POS_TOP ? NSMaxY(sf) - margin - HUD_PANEL_H : NSMinY(sf) + margin;
-    NSRect frame = NSMakeRect(round(NSMidX(sf) - HUD_PANEL_W / 2.0), round(y), HUD_PANEL_W, HUD_PANEL_H);
+    NSRect frame = NSMakeRect(round(NSMidX(sf) - panelW / 2.0), round(y), panelW, HUD_PANEL_H);
     if (!NSEqualRects(panel.frame, frame)) {
         [panel setFrame:frame display:NO];
         lastHit = CGRectNull;
@@ -1848,6 +1855,7 @@ static void hud_cancel_menu_for_slot(uint8_t slot);
         return;
     }
     displayId = u->displayId;
+    customScreen = u->screen;
     NSScreen *screen = [self screen];
     if (screen == nil) {
         BOOL was = ordered;

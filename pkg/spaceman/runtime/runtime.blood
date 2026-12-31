@@ -252,6 +252,8 @@ pub fn WorkspaceRuntime.replace_config(
 ) needs { Backend } {
     if config.spacing() != runtime.config.spacing()
         || config.display_gaps() != runtime.config.display_gaps()
+        || config.layout() != runtime.config.layout()
+        || config.display_layouts() != runtime.config.display_layouts()
     {
         mark_all_exact_spacing(mut runtime)
     }
@@ -907,7 +909,12 @@ priv fn forget_window_on(
     window: spaceman.PhysicalWindowId,
     canvas: spaceman.Rect,
 ) {
-    runtime.workspaces.forget_window_with(workspace, window, runtime.config.layout(), canvas)
+    runtime.workspaces.forget_window_with(
+        workspace,
+        window,
+        layout_for_workspace(runtime, workspace),
+        canvas,
+    )
     clear_fullscreen_restore_if_inactive(mut runtime, workspace)
     runtime.workspaces.forget_floating(window)
     let index = workspace.index()

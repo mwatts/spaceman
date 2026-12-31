@@ -898,8 +898,8 @@ test "per-display gaps reject invalid selectors, types, unknown fields, and out-
             "invalid type for `settings.displays.secondary.gaps`: expected a table, got array",
         ),
         (
-            "[settings.displays.secondary]\nlayout = \"columns\"",
-            "unknown field `layout`, expected `gaps`",
+            "[settings.displays.secondary]\nbogus = 1",
+            "unknown field `bogus`, expected one of `gaps`, `layout`, `splits`, `split_axis`, `split_main`",
         ),
         (
             "[settings.displays.secondary.gaps]\nbogus = 1",
@@ -931,5 +931,78 @@ test "per-display gaps reject invalid selectors, types, unknown fields, and out-
     assert unknown_setting.is_err()
     if unknown_setting.err() is .Some(error) {
         assert error.message.contains("`gaps`, `displays`")
+    }
+}
+
+test "config parses per-display layout and virtual splits" {
+    let source = """
+version = 1
+
+[settings.displays."37D8832A-2D66-02CA-B9F7-8F30A301B230"]
+splits = [1, 2, 1]
+split_axis = "horizontal"
+split_main = 2
+layout = "dwindle"
+
+[settings.displays."37D8832A-2D66-02CA-B9F7-8F30A301B230#1"]
+layout = "columns"
+
+[settings.displays.secondary]
+splits = [1, 1]
+split_axis = "vertical"
+"""
+    let config = Config.parse(source)?
+    assert config.has_display_splits()
+    assert config.has_display_layouts()
+    let uuid: spaceman.DisplaySelector = .Preferred("37D8832A-2D66-02CA-B9F7-8F30A301B230")
+    let slice1: spaceman.DisplaySelector = .Preferred("37D8832A-2D66-02CA-B9F7-8F30A301B230#1")
+    assert config.display_split_for(uuid) == .Some(spaceman.DisplaySplit.ultrawide())
+    assert config.display_layout_for(uuid) == .Some(.Dwindle)
+    assert config.display_layout_for(slice1) == .Some(.Columns)
+    assert config.display_split_for(.Secondary) == .Some(spaceman.DisplaySplit.halves().with_axis(.Vertical))
+}
+
+test "config rejects invalid display splits and layouts" {
+    let cases: [(str, str)] = [
+        (
+            "[settings.displays.main]\nlayout = \"grid\"",
+            "unknown variant `grid` for `settings.displays.main.layout`, expected `dwindle` or `columns`",
+        ),
+        (
+            "[settings.displays.main]\nsplits = [1]",
+            "settings.displays.main.splits must contain between 2 and 4 weights, got 1",
+        ),
+        (
+            "[settings.displays.main]\nsplits = [1, 1, 1, 1, 1]",
+            "settings.displays.main.splits must contain between 2 and 4 weights, got 5",
+        ),
+        (
+            "[settings.displays.main]\nsplits = [0, 1]",
+            "settings.displays.main.splits weights must be between 1 and 100, got 0",
+        ),
+        (
+            "[settings.displays.main]\nsplits = [1, 101]",
+            "settings.displays.main.splits weights must be between 1 and 100, got 101",
+        ),
+        (
+            "[settings.displays.main]\nsplits = [1, 1]\nsplit_main = 3",
+            "settings.displays.main.split_main must be between 1 and 2, got 3",
+        ),
+        (
+            "[settings.displays.main]\nsplit_axis = \"vertical\"",
+            "settings.displays.main.split_axis requires splits",
+        ),
+        (
+            "[settings.displays.main]\nsplit_main = 2",
+            "settings.displays.main.split_main requires splits",
+        ),
+        (
+            "[settings.displays.\"UUID#1\"]\nsplits = [1, 1]",
+            "settings.displays.UUID#1 cannot split a virtual display",
+        ),
+    ]
+    for (body, expected) in cases {
+        let result = try Config.parse("version = 1\n$body\n")
+        assert result.err() == .Some(Error { kind: .Invalid, message: expected.clone() })
     }
 }

@@ -242,7 +242,11 @@ priv fn build_live_settings_snapshot(
         fallback_hud,
     } = move readout
 
-    let outputs = refresh_settings_displays_if_due(state, now)
+    let raw_outputs = refresh_settings_displays_if_due(state, now)
+    let outputs: Option<spaceman.runtime.DisplayOutputs> = match raw_outputs {
+        .Some(raw) => .Some(raw.apply_virtual_splits(config))
+        .None => .None
+    }
     let has_builtin_display = match spaceman.macos.Platform.display_topology() {
         .Some(topology) => topology.builtin > 0u64
         .None => false
@@ -332,6 +336,7 @@ priv fn build_live_settings_snapshot(
         .Shared
     }
     let choices = settings_build_display_choices(outputs, pool_mode)
+    let physical_displays = settings_build_physical_displays(raw_outputs, outputs, config)
     let workspaces = settings_build_workspaces(
         config,
         choices.view_of(),
@@ -423,6 +428,7 @@ priv fn build_live_settings_snapshot(
         default_floats
         shortcuts: shortcut_rows
         labs
+        physical_displays
         activity
     }
 }

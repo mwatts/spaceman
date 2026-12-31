@@ -476,7 +476,7 @@ priv fn MoveWindowOutcome.run(
         let moved_from = runtime.workspaces.move_window_with(
             window,
             target,
-            runtime.config.layout(),
+            layout_for_output(runtime, target_output),
             source_canvas,
             target_canvas,
         )

@@ -35,7 +35,100 @@ priv fn display_watch_lost_displays(watch: DisplayWatch) -> [spaceman.Rect] {
     watch.lost.view_of()
 }
 
-/// Resolves spacing for `display` by layering global -> role -> exact name -> exact ID (UUID).
+/// Resolves the configured virtual monitor split for physical `display` in `outputs`
+/// (role -> exact name -> exact ID).
+pub fn DisplayOutputs.split_for(
+    outputs: DisplayOutputs,
+    config: spaceman.config.Config,
+    display: DisplayOutput,
+) -> Option<spaceman.DisplaySplit> {
+    if !config.has_display_splits() || display.is_virtual() {
+        return .None
+    }
+    let found: Option<spaceman.DisplaySplit> = .None
+    let role: Option<spaceman.DisplaySelector> = if display.is_main {
+        .Some(.Main)
+    } else if outputs.secondary() is .Some(secondary) && secondary.id == display.id {
+        .Some(.Secondary)
+    } else {
+        .None
+    }
+    if role is .Some(selector) {
+        if config.display_split_for(selector) is .Some(split) {
+            found = .Some(split)
+        }
+    }
+    if !display.name.is_empty() {
+        if config.display_split_for(.Preferred(display.name.clone())) is .Some(split) {
+            found = .Some(split)
+        }
+    }
+    if !display.id.is_empty() && display.id != display.name {
+        if config.display_split_for(.Preferred(display.id.clone())) is .Some(split) {
+            found = .Some(split)
+        }
+    }
+    found
+}
+
+/// Expands configured physical display splits into top-level virtual `DisplayOutput` slices.
+///
+/// Returns `outputs` unchanged when no splits are configured. Skips splitting any physical display
+/// whose slices would fall below `320x240` pt or push total displays past `HUD_MAX_DISPLAYS` (`8`).
+pub fn DisplayOutputs.apply_virtual_splits(
+    outputs: DisplayOutputs,
+    config: spaceman.config.Config,
+) -> DisplayOutputs {
+    if !config.has_display_splits() {
+        return outputs.clone()
+    }
+    let raw_displays = outputs.displays()
+    let raw_screens = outputs.screens()
+    let total = raw_displays.len()
+    let expanded = Vec.with_capacity<DisplayOutput>(total)
+    let expanded_bounds = Vec.with_capacity<spaceman.Rect>(total)
+    let any_split = false
+    for i in 0..raw_displays.len() {
+        let display = raw_displays[i]
+        let full = if i < raw_screens.len() { raw_screens[i] } else { display.frame }
+        if outputs.split_for(config, display) is .Some(split) {
+            let extra = split.count() - 1
+            if split.fits(display.frame) && total + extra <= HUD_MAX_DISPLAYS {
+                let slice_frames = split.partition(display.frame)
+                let slice_bounds = split.partition(full)
+                if slice_frames.len() == split.count() && slice_bounds.len() == split.count() {
+                    total = total + extra
+                    any_split = true
+                    for s in 0..split.count() {
+                        let slice_num = (s + 1).to_u8()
+                        expanded.push(DisplayOutput {
+                            id: spaceman.DisplaySplit.virtual_id(display.id, slice_num)
+                            name: spaceman.DisplaySplit.virtual_name(display.name, slice_num)
+                            frame: slice_frames[s]
+                            is_main: display.is_main && slice_num == split.main_slice()
+                            physical_id: .Some(display.id.clone())
+                            physical_name: .Some(display.name.clone())
+                        })
+                        expanded_bounds.push(slice_bounds[s])
+                    }
+                    continue
+                }
+            }
+        }
+        expanded.push(display.clone())
+        expanded_bounds.push(full)
+    }
+    if !any_split {
+        return outputs.clone()
+    }
+    match try DisplayOutputs.with_bounds(move expanded, move expanded_bounds) {
+        .Ok(virtual_outputs) => virtual_outputs
+        .Err(_) => outputs.clone()
+    }
+}
+
+/// Resolves spacing for `display` by layering global -> parent physical display (for virtual
+/// slices) -> role -> exact name -> exact ID.
 priv fn spacing_for_display(
     config: spaceman.config.Config,
     outputs: DisplayOutputs,
@@ -44,6 +137,18 @@ priv fn spacing_for_display(
     let spacing = config.spacing()
     if !config.has_display_gaps() {
         return spacing
+    }
+    if display.physical_name is .Some(phys_name) && !phys_name.is_empty() {
+        if config.display_gaps_for(.Preferred(phys_name.clone())) is .Some(gaps) {
+            spacing = spacing.with_gaps(gaps)
+        }
+    }
+    if display.physical_id is .Some(phys_id) && !phys_id.is_empty() {
+        if display.physical_name != .Some(phys_id.clone()) {
+            if config.display_gaps_for(.Preferred(phys_id.clone())) is .Some(gaps) {
+                spacing = spacing.with_gaps(gaps)
+            }
+        }
     }
     let role: Option<spaceman.DisplaySelector> = if display.is_main {
         .Some(.Main)
@@ -70,8 +175,56 @@ priv fn spacing_for_display(
     spacing
 }
 
+/// Resolves tiling layout mode for `display` by layering global -> parent physical display
+/// (for virtual slices) -> role -> exact name -> exact ID.
+priv fn layout_for_display(
+    config: spaceman.config.Config,
+    outputs: DisplayOutputs,
+    display: DisplayOutput,
+) -> spaceman.LayoutMode {
+    let mode = config.layout()
+    if !config.has_display_layouts() {
+        return mode
+    }
+    if display.physical_name is .Some(phys_name) && !phys_name.is_empty() {
+        if config.display_layout_for(.Preferred(phys_name.clone())) is .Some(found) {
+            mode = found
+        }
+    }
+    if display.physical_id is .Some(phys_id) && !phys_id.is_empty() {
+        if display.physical_name != .Some(phys_id.clone()) {
+            if config.display_layout_for(.Preferred(phys_id.clone())) is .Some(found) {
+                mode = found
+            }
+        }
+    }
+    let role: Option<spaceman.DisplaySelector> = if display.is_main {
+        .Some(.Main)
+    } else if outputs.secondary() is .Some(secondary) && secondary.id == display.id {
+        .Some(.Secondary)
+    } else {
+        .None
+    }
+    if role is .Some(selector) {
+        if config.display_layout_for(selector) is .Some(found) {
+            mode = found
+        }
+    }
+    if !display.name.is_empty() {
+        if config.display_layout_for(.Preferred(display.name.clone())) is .Some(found) {
+            mode = found
+        }
+    }
+    if !display.id.is_empty() && display.id != display.name {
+        if config.display_layout_for(.Preferred(display.id.clone())) is .Some(found) {
+            mode = found
+        }
+    }
+    mode
+}
+
 /// Resolves spacing for the display in `outputs` whose frame equals `output`, or global spacing.
-/// Layers global -> role (`main` / first non-main `secondary`) -> exact name -> exact ID (UUID).
+/// Layers global -> parent physical display -> role -> exact name -> exact ID.
 pub fn DisplayOutputs.spacing_for(
     outputs: DisplayOutputs,
     config: spaceman.config.Config,
@@ -85,6 +238,52 @@ pub fn DisplayOutputs.spacing_for(
         }
     }
     config.spacing()
+}
+
+/// Resolves tiling layout mode for the display in `outputs` whose frame equals `output`, or the
+/// global layout mode. Layers global -> parent physical display -> role -> exact name -> exact ID.
+pub fn DisplayOutputs.layout_for(
+    outputs: DisplayOutputs,
+    config: spaceman.config.Config,
+    output: spaceman.Rect,
+) -> spaceman.LayoutMode {
+    if config.has_display_layouts() {
+        for display in outputs.displays() {
+            if display.frame == output {
+                return layout_for_display(config, outputs, display)
+            }
+        }
+    }
+    config.layout()
+}
+
+/// Resolves tiling layout mode for `output` against `runtime`'s last known displays.
+priv fn layout_for_output(runtime: WorkspaceRuntime, output: spaceman.Rect) -> spaceman.LayoutMode {
+    if runtime.config.has_display_layouts() {
+        match runtime.displays.known {
+            .Some(outputs) => outputs.layout_for(runtime.config, output)
+            .None => runtime.config.layout()
+        }
+    } else {
+        runtime.config.layout()
+    }
+}
+
+/// Resolves tiling layout mode for `workspace`'s assigned display against last known displays.
+priv fn layout_for_workspace(
+    runtime: WorkspaceRuntime,
+    workspace: spaceman.WorkspaceId,
+) -> spaceman.LayoutMode {
+    if !runtime.config.has_display_layouts() {
+        return runtime.config.layout()
+    }
+    match runtime.displays.known {
+        .Some(outputs) => {
+            let output = output_for(runtime.workspaces, workspace, outputs)
+            outputs.layout_for(runtime.config, output)
+        }
+        .None => runtime.config.layout()
+    }
 }
 
 /// Marks every workspace slot as needing a zero-tolerance layout pass after a spacing change.
@@ -106,7 +305,7 @@ priv fn layout_settings(runtime: WorkspaceRuntime, output: spaceman.Rect) -> spa
     }
     spaceman.Settings.for_output(output)
         .with_spacing(spacing)
-        .with_layout(runtime.config.layout())
+        .with_layout(layout_for_output(runtime, output))
 }
 
 /// The last known display canvas for `workspace`, or an empty rect before
@@ -138,7 +337,7 @@ priv fn move_tiled_to(
     runtime.workspaces.move_window_with(
         window,
         target,
-        runtime.config.layout(),
+        layout_for_output(runtime, target_output),
         source_canvas,
         target_canvas,
     )

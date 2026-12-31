@@ -2509,6 +2509,28 @@ priv fn native_settings_locate_offsets(
         let _ = wire_read_bool(bytes, mut cursor)?
     }
 
+    let phys_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+    for _ in 0..phys_n {
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_i32(bytes, mut cursor)?
+        let _ = wire_read_i32(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)?
+        let _ = wire_read_u8(bytes, mut cursor)?
+        if wire_read_bool(bytes, mut cursor)? {
+            let _ = wire_read_u8(bytes, mut cursor)?
+            let _ = wire_read_u8(bytes, mut cursor)?
+            let slice_n = wire_read_u8(bytes, mut cursor)?.to_u64()
+            for _ in 0..slice_n {
+                let _ = wire_read_u8(bytes, mut cursor)?
+                let _ = wire_read_u8(bytes, mut cursor)?
+                let _ = wire_read_u8(bytes, mut cursor)?
+            }
+        }
+    }
+
     let activity_start_at = cursor.at
     let _ = wire_read_optional_str(bytes, mut cursor)? // read_error
     for _ in 0..8 {
@@ -5196,5 +5218,43 @@ test "native ghost overlay and focus cues decoders and SlotTier match oracle" {
         // Cross-kind header rejection.
         assert TestNative.test_ghost_overlay_decode(valid_focus, mut ghost_counts) == SM_ERR_INVALID
         assert TestNative.test_focus_cues_decode(valid_ghost, mut focus_counts) == SM_ERR_INVALID
+
+        // Settings physical_displays virtual split decode.
+        let settings_counts: [u32] = std.slice.new<u32>(10u64, 0u32)
+        let phys_snapshot = SettingsWindow.Snapshot {
+            swipe_threshold: spaceman.Swipe.Threshold.normal()
+            physical_displays: [
+                SettingsWindow.PhysicalDisplay {
+                    id: "UW-UUID"
+                    name: "Dell U4025QW"
+                    width: 5120
+                    height: 1415
+                    is_main: true
+                    is_builtin: false
+                    layout_override: .None
+                    effective_layout: .Dwindle
+                    split: .Some(spaceman.DisplaySplit.ultrawide())
+                    slices: [
+                        SettingsWindow.PhysicalSlice {
+                            weight: 1u8
+                            layout_override: .Some(.Columns)
+                            effective_layout: .Columns
+                        },
+                        SettingsWindow.PhysicalSlice {
+                            weight: 2u8
+                            layout_override: .None
+                            effective_layout: .Dwindle
+                        },
+                        SettingsWindow.PhysicalSlice {
+                            weight: 1u8
+                            layout_override: .Some(.Columns)
+                            effective_layout: .Columns
+                        },
+                    ]
+                },
+            ]
+        }
+        let phys_bytes = settings_encode(.Update { snapshot: move phys_snapshot })
+        assert TestNative.test_settings_decode(phys_bytes, mut settings_counts) == SM_OK
     }
 }

@@ -842,8 +842,8 @@ test "settings_update_detail_extraction_and_banner_independence" {
     assert settings_update_detail(.Failed, .Some(failed_msg.clone()), .None) == .Some(failed_msg.clone())
 }
 
-test "settings_preview_scenes_all_49_resolve" {
-    assert PREVIEW_SCENE_NAMES.len() == 49u64
+test "settings_preview_scenes_all_51_resolve" {
+    assert PREVIEW_SCENE_NAMES.len() == 51u64
     for name in PREVIEW_SCENE_NAMES {
         let spec = build_preview_spec(name)
         assert spec.is_some()
@@ -878,6 +878,8 @@ test "settings_preview_scenes_all_49_resolve" {
     assert build_preview_spec("switcher").is_some()
     assert build_preview_spec("switcher-light").is_some()
     assert build_preview_spec("switcher-multi").is_some()
+    assert build_preview_spec("settings-workspaces-virtual").is_some()
+    assert build_preview_spec("settings-workspaces-virtual-light").is_some()
     assert build_preview_spec("switcher-drag").is_some()
 }
 
@@ -1036,5 +1038,90 @@ test "settings_action_set_shortcut_option_key_persists_and_omits_default" {
         assert !source.contains("option_key")
         let after_both = spaceman.store.load_config_at(paths.config)?
         assert after_both.shortcuts().option_key == .Both
+    }
+}
+
+test "settings_build_physical_displays_projects_splits_and_slice_layouts" {
+    let raw = spaceman.runtime.DisplayOutputs.new([
+        spaceman.runtime.DisplayOutput {
+            id: "UW-UUID"
+            name: "Dell U4025QW"
+            frame: spaceman.Rect.new(0, 25, 5120, 1415)
+            is_main: true
+        },
+    ])?
+    let config = spaceman.config.Config.parse("""
+version = 1
+
+[settings]
+layout = "dwindle"
+
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+
+[settings.displays."UW-UUID#1"]
+layout = "columns"
+""")?
+    let effective = raw.apply_virtual_splits(config)
+    let physical = settings_build_physical_displays(.Some(raw), .Some(effective), config)
+    assert physical.len() == 1u64
+    assert physical[0].id == "UW-UUID"
+    assert physical[0].width == 5120
+    assert physical[0].height == 1415
+    assert physical[0].is_main
+    assert physical[0].split == .Some(spaceman.DisplaySplit.ultrawide())
+    assert physical[0].slices.len() == 3u64
+    assert physical[0].slices[0].layout_override == .Some(.Columns)
+    assert physical[0].slices[0].effective_layout == .Columns
+    assert physical[0].slices[1].layout_override == .None
+    assert physical[0].slices[1].effective_layout == .Dwindle
+    assert physical[0].slices[2].layout_override == .None
+    assert physical[0].slices[2].effective_layout == .Dwindle
+}
+
+test "settings_action_set_display_split_and_layout_persists_and_updates_host" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        spaceman.macos.MainNative,
+        spaceman.macos.WorkerNative,
+        spaceman.macos.Host.Live,
+        spaceman.macos.Platform.Live,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sm-virtual-display")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = backend_test_paths(tmp.path())
+        spaceman.store.write_atomic_owner_only(paths.config, "version = 1\n")?
+
+        let start = std.time.Instant { ns: 1_000_000_000u64 }
+        let shared = std.sync.Shared.new_mutex<MainHostState>(backend_test_host_state(start))
+        defer std.sync.Shared.release_mutex(move shared)
+
+        let split = spaceman.DisplaySplit.ultrawide()
+        let _ = handle_settings_action(shared, paths, .SetDisplaySplit {
+            selector: "UW-UUID"
+            split: .Some(split)
+        })
+        assert shared.with_mutex { s => s.settings.ui_error.is_none() && s.sticky_dirty }
+        let after_split = spaceman.store.load_config_at(paths.config)?
+        assert after_split.display_split_for(.Preferred("UW-UUID")) == .Some(split)
+
+        let _ = handle_settings_action(shared, paths, .SetDisplayLayout {
+            selector: "UW-UUID#1"
+            mode: .Some(.Columns)
+        })
+        assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+        let after_layout = spaceman.store.load_config_at(paths.config)?
+        assert after_layout.display_layout_for(.Preferred("UW-UUID#1")) == .Some(.Columns)
+
+        let _ = handle_settings_action(shared, paths, .SetDisplaySplit {
+            selector: "UW-UUID"
+            split: .None
+        })
+        assert shared.with_mutex { s => s.settings.ui_error.is_none() }
+        let cleared = spaceman.store.load_config_at(paths.config)?
+        assert !cleared.has_display_splits()
     }
 }

@@ -147,6 +147,64 @@ pub fn GapsDocument.write_json(gaps: GapsDocument, mut w: std.json.Writer) {
     }
 }
 
+/// Sparse `[settings.displays.<selector>]` table preserved by CLI edits.
+@derive(Eq, Show)
+pub struct DisplayDocument {
+    pub layout: Option<spaceman.LayoutMode> = .None
+    pub splits: Option<Vec<i64>> = .None
+    pub split_axis: Option<spaceman.Axis> = .None
+    pub split_main: Option<i64> = .None
+    pub gaps: GapsDocument = GapsDocument {}
+}
+
+pub fn DisplayDocument.default() -> DisplayDocument {
+    DisplayDocument {}
+}
+
+impl std.Default for DisplayDocument {
+    fn default() -> DisplayDocument { DisplayDocument {} }
+}
+
+pub fn DisplayDocument.is_empty(display: DisplayDocument) -> bool {
+    display.layout.is_none()
+        && display.splits.is_none()
+        && display.split_axis.is_none()
+        && display.split_main.is_none()
+        && display.gaps.is_empty()
+}
+
+pub fn DisplayDocument.has_direct_fields(display: DisplayDocument) -> bool {
+    display.layout.is_some()
+        || display.splits.is_some()
+        || display.split_axis.is_some()
+        || display.split_main.is_some()
+}
+
+pub fn DisplayDocument.write_json(display: DisplayDocument, mut w: std.json.Writer) {
+    w.object { w =>
+        if display.layout is .Some(layout) {
+            w.field_str("layout", layout.to_str())
+        }
+        if display.splits is .Some(splits) {
+            w.field_array("splits", { w =>
+                for weight in splits {
+                    w.i64(weight)
+                }
+            })
+        }
+        if display.split_axis is .Some(axis) {
+            w.field_str("split_axis", axis.to_str())
+        }
+        if display.split_main is .Some(main) {
+            w.field_i64("split_main", main)
+        }
+        if !display.gaps.is_empty() {
+            w.key("gaps")
+            display.gaps.write_json(mut w)
+        }
+    }
+}
+
 /// Sparse `[settings]` table as written: only the keys the file sets.
 @derive(Eq, Show)
 pub struct SettingsDocument {
@@ -168,8 +226,8 @@ pub struct SettingsDocument {
     pub single_window_max_height: Option<i64> = .None
     pub workspace_order: Option<Vec<spaceman.WorkspaceId>> = .None
     pub gaps: GapsDocument = GapsDocument {}
-    /// `[settings.displays.<selector>.gaps]`, carried through untouched by CLI edits.
-    pub displays: std.BTreeMap<str, GapsDocument>
+    /// `[settings.displays.<selector>]`, carried through untouched by CLI edits.
+    pub displays: std.BTreeMap<str, DisplayDocument>
 }
 
 /// Returns an empty `[settings]` document.
@@ -489,7 +547,7 @@ pub struct EffectiveSettings {
     pub single_window_max_height: i32
     pub workspace_order: Vec<spaceman.WorkspaceId>
     pub gaps: EffectiveGaps
-    pub displays: std.BTreeMap<str, GapsDocument>
+    pub displays: std.BTreeMap<str, DisplayDocument>
 }
 
 /// Writes `settings` as a JSON object in exact oracle field order.
@@ -523,11 +581,9 @@ pub fn EffectiveSettings.write_json(settings: EffectiveSettings, mut w: std.json
             w.field_object("displays", { w =>
                 for entry in entries {
                     let selector = entry.0
-                    let gaps = entry.1
-                    w.field_object(selector, { w =>
-                        w.key("gaps")
-                        gaps.write_json(mut w)
-                    })
+                    let display = entry.1
+                    w.key(selector)
+                    display.write_json(mut w)
                 }
             })
         }
@@ -1105,14 +1161,14 @@ priv fn GapsDocument.from_toml(value: toml.Value, prefix: str) -> GapsDocument f
     gaps
 }
 
-priv fn decode_document_display_gaps(
+priv fn decode_document_displays(
     value: toml.Value,
-) -> std.BTreeMap<str, GapsDocument> fails { Error } {
+) -> std.BTreeMap<str, DisplayDocument> fails { Error } {
     let .Table(entries) = value else {
         let kind = document_toml_kind(value)
         fail Error { message: "invalid type for `settings.displays`: expected a table, got $kind" }
     }
-    let out = std.BTreeMap.new<str, GapsDocument>()
+    let out = std.BTreeMap.new<str, DisplayDocument>()
     for entry in entries {
         let selector = entry.key
         if spaceman.trimmed_unicode(selector).is_empty() {
@@ -1124,17 +1180,48 @@ priv fn decode_document_display_gaps(
                 message: "invalid type for `settings.displays.$selector`: expected a table, got $kind"
             }
         }
-        let gaps = GapsDocument {}
+        let display = DisplayDocument {}
         for field in fields {
             let key = field.key
             if key == "gaps" {
-                gaps = GapsDocument.from_toml(field.value, "settings.displays.$selector.gaps")?
+                display.gaps = GapsDocument.from_toml(field.value, "settings.displays.$selector.gaps")?
+            } else if key == "layout" {
+                display.layout = .Some(decode_document_choice(
+                    field.value,
+                    "settings.displays.$selector.layout",
+                    "`dwindle` or `columns`",
+                    { text => spaceman.LayoutMode.parse(text) },
+                )?)
+            } else if key == "splits" {
+                let .Array(items) = field.value else {
+                    let kind = document_toml_kind(field.value)
+                    fail Error {
+                        message: "invalid type for `settings.displays.$selector.splits`: expected an array, got $kind"
+                    }
+                }
+                let weights = Vec.with_capacity<i64>(items.len())
+                for item in items {
+                    weights.push(decode_document_i64(item, "settings.displays.$selector.splits")?)
+                }
+                display.splits = .Some(move weights)
+            } else if key == "split_axis" {
+                display.split_axis = .Some(decode_document_choice(
+                    field.value,
+                    "settings.displays.$selector.split_axis",
+                    "`horizontal` or `vertical`",
+                    { text => spaceman.Axis.parse(text) },
+                )?)
+            } else if key == "split_main" {
+                display.split_main = .Some(decode_document_i64(
+                    field.value,
+                    "settings.displays.$selector.split_main",
+                )?)
             } else {
                 fail Error { message: "unknown field `$key` in settings.displays.$selector" }
             }
         }
-        if !gaps.is_empty() {
-            out.insert(selector.clone(), move gaps)
+        if !display.is_empty() {
+            out.insert(selector.clone(), move display)
         }
     }
     out
@@ -1223,7 +1310,7 @@ priv fn SettingsDocument.from_toml(value: toml.Value) -> SettingsDocument fails 
         } else if key == "gaps" {
             settings.gaps = GapsDocument.from_toml(entry.value, "settings.gaps")?
         } else if key == "displays" {
-            settings.displays = decode_document_display_gaps(entry.value)?
+            settings.displays = decode_document_displays(entry.value)?
         } else {
             fail Error { message: "unknown field `$key` in settings" }
         }
@@ -1646,7 +1733,7 @@ priv fn append_settings_toml(mut out: str, settings: SettingsDocument) {
         }
     }
     append_gaps_toml(mut out, "settings.gaps", settings.gaps)
-    append_display_gaps_toml(mut out, settings.displays)
+    append_display_settings_toml(mut out, settings.displays)
 }
 
 priv fn append_gaps_toml(mut out: str, header: str, gaps: GapsDocument) {
@@ -1662,10 +1749,38 @@ priv fn append_gaps_toml(mut out: str, header: str, gaps: GapsDocument) {
     append_toml_i64_option(mut out, "right", gaps.right)
 }
 
-priv fn append_display_gaps_toml(mut out: str, displays: std.BTreeMap<str, GapsDocument>) {
+priv fn format_splits_pretty(splits: [i64]) -> str {
+    let out = "["
+    for i in 0..splits.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        let value = splits[i]
+        out.push("$value")
+    }
+    out.push("]")
+    out
+}
+
+priv fn append_display_settings_toml(mut out: str, displays: std.BTreeMap<str, DisplayDocument>) {
     for entry in displays.entries_cloned() {
         let key = spaceman.config.format_toml_key(entry.0)
-        append_gaps_toml(mut out, "settings.displays.$key.gaps", entry.1)
+        let display = entry.1
+        if display.has_direct_fields() {
+            out.push("\n[settings.displays.$key]\n")
+            if display.layout is .Some(layout) {
+                append_toml_str_line(mut out, "layout", layout.to_str())
+            }
+            if display.splits is .Some(splits) {
+                let rendered = format_splits_pretty(splits.view_of())
+                out.push("splits = $rendered\n")
+            }
+            if display.split_axis is .Some(axis) {
+                append_toml_str_line(mut out, "split_axis", axis.to_str())
+            }
+            append_toml_i64_option(mut out, "split_main", display.split_main)
+        }
+        append_gaps_toml(mut out, "settings.displays.$key.gaps", display.gaps)
     }
 }
 
@@ -1696,7 +1811,7 @@ priv fn append_effective_settings_toml(mut out: str, settings: EffectiveSettings
     out.push("bottom = ${settings.gaps.bottom}\n")
     out.push("left = ${settings.gaps.left}\n")
     out.push("right = ${settings.gaps.right}\n")
-    append_display_gaps_toml(mut out, settings.displays)
+    append_display_settings_toml(mut out, settings.displays)
 }
 
 priv fn append_labs_toml(mut out: str, labs: spaceman.config.LabsDocument) {

@@ -19,11 +19,21 @@ priv fn apply_edited_config_to_host(
         config: .Some(move snapshot)
     }
     let probe_slot: Option<spaceman.runtime.HostProbe> = .Some(move probe)
+    let config_slot: Option<spaceman.config.Config> = .Some(edited.config.clone())
     let hud_to_apply: Option<spaceman.macos.Hud.Config> = .None
     state.with_mutex { mut s =>
         s.settings.ui_error = .None
         s.settings.config_cache = .None
         s.last_config_stamp = stamp
+        if config_slot.take() is .Some(next_config) {
+            let splits_changed = s.config.display_splits() != next_config.display_splits()
+            let layouts_changed = s.config.display_layouts() != next_config.display_layouts()
+            s.config = move next_config
+            if splits_changed || layouts_changed {
+                s.sticky_dirty = true
+                s.settings.displays_dirty = true
+            }
+        }
         if s.hud_config != next_hud {
             s.hud_config = next_hud
             hud_to_apply = .Some(next_hud)
@@ -470,6 +480,24 @@ priv fn handle_settings_action(
             state,
             paths,
             .SetLayout { mode },
+            .Some(.Retile),
+        )
+        .SetDisplaySplit { selector, split } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetDisplaySplit {
+                selector: spaceman.DisplaySelector.parse(selector)
+                split
+            },
+            .Some(.Retile),
+        )
+        .SetDisplayLayout { selector, mode } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetDisplayLayout {
+                selector: spaceman.DisplaySelector.parse(selector)
+                mode
+            },
             .Some(.Retile),
         )
         .SetSpacing { spacing } => apply_settings_config_edit(

@@ -43,6 +43,8 @@ pub enum Edit {
     SetMouseFollowsFocus { mode: spaceman.MouseFollowsFocus }
     SetPauseOnBuiltinDisplay { state: spaceman.ToggleState }
     SetLayout { mode: spaceman.LayoutMode }
+    SetDisplayLayout { selector: spaceman.DisplaySelector, mode: Option<spaceman.LayoutMode> }
+    SetDisplaySplit { selector: spaceman.DisplaySelector, split: Option<spaceman.DisplaySplit> }
     /// Writes `settings.update_channel` explicitly when `.Some` (including `"stable"`, so
     /// beta-stamped builds can opt out of beta), or removes the key when `.None`.
     SetUpdateChannel { channel: Option<spaceman.UpdateChannel> }
@@ -144,6 +146,8 @@ pub fn apply_edit(source: str, edit: Edit) -> EditedConfig fails { Error } {
             "layout",
             Edit.non_default_string(mode.to_str(), spaceman.LayoutMode.default().to_str()),
         )?
+        .SetDisplayLayout { selector, mode } => Edit.apply_display_layout(source, selector, mode)?
+        .SetDisplaySplit { selector, split } => Edit.apply_display_split(source, selector, split)?
         .SetUpdateChannel { channel } => {
             let raw: Option<str> = match channel {
                 .Some(value) => .Some(toml.format_toml_string(value.to_str()))
@@ -248,6 +252,93 @@ priv fn Edit.set_setting(
     raw_value: Option<str>,
 ) -> str fails { Error } {
     Edit.set_table_key(source, "settings", key, raw_value)?
+}
+
+priv fn Edit.prune_display_tables(source: str, display_table: str) -> str fails { Error } {
+    let without_display = remove_table_if_empty(source, display_table, TOML_SPEC)?
+    let without_displays = remove_table_if_empty(without_display, "settings.displays", TOML_SPEC)?
+    remove_table_if_empty(without_displays, "settings", TOML_SPEC)?
+}
+
+priv fn Edit.set_display_key(
+    source: str,
+    display_table: str,
+    key: str,
+    raw_value: Option<str>,
+) -> str fails { Error } {
+    let path = "$display_table.$key"
+    match raw_value {
+        .Some(raw) => set_toml_raw(source, path, raw)?
+        .None => {
+            let next = remove_path(source, path, TOML_SPEC)?
+            Edit.prune_display_tables(next, display_table)?
+        }
+    }
+}
+
+priv fn Edit.display_table_path(selector: spaceman.DisplaySelector) -> str fails { Error } {
+    let raw = selector.to_str()
+    if spaceman.trimmed_unicode(raw).is_empty() {
+        fail Error { kind: .Invalid, message: "settings.displays selector cannot be empty" }
+    }
+    let key = format_toml_key(raw)
+    "settings.displays.$key"
+}
+
+priv fn Edit.apply_display_layout(
+    source: str,
+    selector: spaceman.DisplaySelector,
+    mode: Option<spaceman.LayoutMode>,
+) -> str fails { Error } {
+    let table = Edit.display_table_path(selector)?
+    let raw: Option<str> = match mode {
+        .Some(layout) => .Some(toml.format_toml_string(layout.to_str()))
+        .None => .None
+    }
+    Edit.set_display_key(source, table, "layout", raw)?
+}
+
+priv fn Edit.apply_display_split(
+    source: str,
+    selector: spaceman.DisplaySelector,
+    split: Option<spaceman.DisplaySplit>,
+) -> str fails { Error } {
+    let raw_selector = selector.to_str()
+    if split.is_some() && spaceman.DisplaySplit.is_virtual_id(raw_selector) {
+        fail Error {
+            kind: .Invalid
+            message: "settings.displays.$raw_selector cannot split a virtual display"
+        }
+    }
+    let table = Edit.display_table_path(selector)?
+    match split {
+        .None => {
+            let s1 = Edit.set_display_key(source, table, "splits", .None)?
+            let s2 = Edit.set_display_key(s1, table, "split_axis", .None)?
+            Edit.set_display_key(s2, table, "split_main", .None)?
+        }
+        .Some(value) => {
+            let s1 = Edit.set_display_key(
+                source,
+                table,
+                "splits",
+                .Some(value.format_toml_weights()),
+            )?
+            let axis_raw: Option<str> = if value.axis == spaceman.Axis.Horizontal {
+                .None
+            } else {
+                .Some(toml.format_toml_string(value.axis.to_str()))
+            }
+            let s2 = Edit.set_display_key(s1, table, "split_axis", axis_raw)?
+            let main_raw: Option<str> = if value.main_slice() == 1u8 {
+                .None
+            } else {
+                let slice = value.main_slice()
+                .Some("$slice")
+            }
+            Edit.set_display_key(s2, table, "split_main", main_raw)?
+        }
+    }
 }
 
 priv fn Edit.non_default_string(value: str, default_value: str) -> Option<str> {

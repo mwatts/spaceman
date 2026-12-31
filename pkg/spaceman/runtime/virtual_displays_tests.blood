@@ -1,0 +1,266 @@
+/// Unit and runtime integration tests for virtual display synthesis, per-display layout
+/// overrides, interior-slice parking, HUD screen rects, and inactive-slice dimming.
+namespace spaceman.runtime
+
+priv fn virtual_ultrawide_raw() -> DisplayOutputs {
+    let displays: Vec<DisplayOutput> = [
+        DisplayOutput {
+            id: "UW-UUID"
+            name: "Dell U4025QW"
+            frame: test_rect(0, 25, 5120, 1415)
+            is_main: true
+        },
+    ]
+    let bounds: Vec<spaceman.Rect> = [test_rect(0, 0, 5120, 1440)]
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
+        .Ok(outputs) => outputs
+        .Err(_) => {
+            assert false
+            test_single_output()
+        }
+    }
+}
+
+test "virtual_display: apply_virtual_splits partitions ultrawide and preserves physical parent" {
+    let config = test_parse_config("""
+version = 1
+
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+""")
+    let raw = virtual_ultrawide_raw()
+    let expanded = raw.apply_virtual_splits(config)
+    let displays = expanded.displays()
+    let screens = expanded.screens()
+    assert displays.len() == 3
+    assert screens.len() == 3
+
+    assert displays[0].id == "UW-UUID#1"
+    assert displays[0].name == "Dell U4025QW (1)"
+    assert displays[0].frame == test_rect(0, 25, 1280, 1415)
+    assert screens[0] == test_rect(0, 0, 1280, 1440)
+    assert !displays[0].is_main
+    assert displays[0].is_virtual()
+    assert displays[0].physical_display_id() == "UW-UUID"
+    assert displays[0].physical_display_name() == "Dell U4025QW"
+
+    assert displays[1].id == "UW-UUID#2"
+    assert displays[1].frame == test_rect(1280, 25, 2560, 1415)
+    assert screens[1] == test_rect(1280, 0, 2560, 1440)
+    assert displays[1].is_main
+    assert expanded.main().id == "UW-UUID#2"
+
+    assert displays[2].id == "UW-UUID#3"
+    assert displays[2].frame == test_rect(3840, 25, 1280, 1415)
+    assert screens[2] == test_rect(3840, 0, 1280, 1440)
+    assert !displays[2].is_main
+
+    assert expanded.label(displays[0]) == "Dell U4025QW (1 from left)"
+    assert expanded.label(displays[1]) == "Dell U4025QW (2 from left)"
+    assert expanded.label(displays[2]) == "Dell U4025QW (3 from left)"
+}
+
+test "virtual_display: synthesis skips tiny slices and respects 8-display cap" {
+    let tiny_raw = test_outputs_from([
+        DisplayOutput {
+            id: "TINY"
+            name: "Tiny"
+            frame: test_rect(0, 0, 600, 500)
+            is_main: true
+        },
+    ])
+    let split_config = test_parse_config("""
+version = 1
+
+[settings.displays."TINY"]
+splits = [1, 1]
+""")
+    let unchanged = tiny_raw.apply_virtual_splits(split_config)
+    assert unchanged.displays().len() == 1
+    assert unchanged.displays()[0].id == "TINY"
+    assert !unchanged.displays()[0].is_virtual()
+
+    // 7 physical displays: splitting the first into 3 would yield 9 (> 8), so it stays whole.
+    let seven: Vec<DisplayOutput> = [
+        DisplayOutput { id: "D1", name: "D1", frame: test_rect(0, 0, 3840, 1440), is_main: true },
+        DisplayOutput { id: "D2", name: "D2", frame: test_rect(3840, 0, 1920, 1080), is_main: false },
+        DisplayOutput { id: "D3", name: "D3", frame: test_rect(5760, 0, 1920, 1080), is_main: false },
+        DisplayOutput { id: "D4", name: "D4", frame: test_rect(7680, 0, 1920, 1080), is_main: false },
+        DisplayOutput { id: "D5", name: "D5", frame: test_rect(9600, 0, 1920, 1080), is_main: false },
+        DisplayOutput { id: "D6", name: "D6", frame: test_rect(11520, 0, 1920, 1080), is_main: false },
+        DisplayOutput { id: "D7", name: "D7", frame: test_rect(13440, 0, 1920, 1080), is_main: false },
+    ]
+    let seven_raw = test_outputs_from(move seven)
+    let over_cap = test_parse_config("""
+version = 1
+
+[settings.displays."D1"]
+splits = [1, 1, 1]
+""")
+    assert seven_raw.apply_virtual_splits(over_cap).displays().len() == 7
+
+    let at_cap = test_parse_config("""
+version = 1
+
+[settings.displays."D1"]
+splits = [1, 1]
+""")
+    assert seven_raw.apply_virtual_splits(at_cap).displays().len() == 8
+}
+
+test "virtual_display: layout and gap overrides layer parent physical -> role -> name -> virtual id" {
+    let config = test_parse_config("""
+version = 1
+
+[settings]
+layout = "dwindle"
+
+[settings.gaps]
+inner = 4
+
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+layout = "columns"
+
+[settings.displays."UW-UUID".gaps]
+top = 20
+
+[settings.displays.main]
+layout = "dwindle"
+
+[settings.displays."UW-UUID#3".gaps]
+top = 0
+""")
+    let expanded = virtual_ultrawide_raw().apply_virtual_splits(config)
+    let displays = expanded.displays()
+
+    // Slice 1 inherits parent physical layout ("columns") and parent physical gap (top = 20).
+    assert expanded.layout_for(config, displays[0].frame) == .Columns
+    assert expanded.spacing_for(config, displays[0].frame).top == 20
+    assert expanded.spacing_for(config, displays[0].frame).inner == 4
+
+    // Slice 2 is main, so role `main` overrides parent physical layout to "dwindle".
+    assert expanded.layout_for(config, displays[1].frame) == .Dwindle
+    assert expanded.spacing_for(config, displays[1].frame).top == 20
+
+    // Slice 3 inherits "columns", and its exact virtual ID overrides top gap to 0.
+    assert expanded.layout_for(config, displays[2].frame) == .Columns
+    assert expanded.spacing_for(config, displays[2].frame).top == 0
+}
+
+test "virtual_display: independent layouts, interior parking, HUD screens, and inactive slice dimming" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let config = test_parse_config("""
+version = 1
+
+[settings]
+per_display_workspaces = true
+layout = "dwindle"
+
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+
+[settings.displays."UW-UUID#1"]
+layout = "columns"
+
+[labs]
+dim_inactive_displays = true
+""")
+        let outputs = virtual_ultrawide_raw().apply_virtual_splits(config)
+        let left_frame = outputs.displays()[0].frame
+        let center_frame = outputs.displays()[1].frame
+        let right_frame = outputs.displays()[2].frame
+
+        // Open 3 windows on Slice 1 (Columns) and 3 windows on Slice 2 (Dwindle).
+        let l1 = test_window(1)
+        let l2 = test_window(2)
+        let l3 = test_window(3)
+        let c1 = test_window(4)
+        let c2 = test_window(5)
+        let c3 = test_window(6)
+        let lr = test_rect(left_frame.x + 40, left_frame.y + 40, 400, 400)
+        let cr = test_rect(center_frame.x + 40, center_frame.y + 40, 600, 600)
+        fake_update_state { mut s =>
+            s.frames.insert(l1, lr)
+            s.frames.insert(l2, lr)
+            s.frames.insert(l3, lr)
+            s.frames.insert(c1, cr)
+            s.frames.insert(c2, cr)
+            s.frames.insert(c3, cr)
+            s.focused = .Some(c1)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                c1,
+                [(l1, lr), (l2, lr), (l3, lr), (c1, cr), (c2, cr), (c3, cr)],
+            ))
+        }
+
+        let runtime = test_runtime_with_config(config)
+        let .Ok(status) = test_run_action(mut runtime, .Retile, outputs.clone()) else {
+            assert false
+            return
+        }
+        assert status.failed == 0
+
+        // Slice 1 uses Columns: all 3 windows span full height side by side.
+        let fl1 = test_frame_of(l1)
+        let fl2 = test_frame_of(l2)
+        let fl3 = test_frame_of(l3)
+        assert fl1.height == left_frame.height
+        assert fl2.height == left_frame.height
+        assert fl3.height == left_frame.height
+        assert fl1.x < fl2.x && fl2.x < fl3.x
+
+        // Slice 2 uses Dwindle: c1 gets full height on left half, c2/c3 split vertically on right.
+        let fc1 = test_frame_of(c1)
+        let fc2 = test_frame_of(c2)
+        let fc3 = test_frame_of(c3)
+        assert fc1.height == center_frame.height
+        assert fc2.height < center_frame.height
+        assert fc3.height < center_frame.height
+        assert fc2.y != fc3.y
+
+        // Dim inactive displays targets the 2 inactive virtual slices with their exact slice rects.
+        let cues = focus_cues_with(mut runtime, outputs, .Some(c1), .Some(c1), .None)
+        assert cues.dimmed_displays.len() == 2
+        assert cues.dimmed_screens.len() == 2
+        assert cues.dimmed_displays == ["UW-UUID#1", "UW-UUID#3"]
+        assert cues.dimmed_screens == [
+            test_rect(0, 0, 1280, 1440),
+            test_rect(3840, 0, 1280, 1440),
+        ]
+
+        // Switch center slice (main) to workspace 2: interior-slice windows must park completely
+        // clear of ALL 3 virtual slices (never overlapping Slice 1 or Slice 3).
+        let .Ok(switched) = test_run_action(
+            mut runtime,
+            .SelectWorkspace { workspace: test_ws(2) },
+            outputs.clone(),
+        ) else {
+            assert false
+            return
+        }
+        assert switched.failed == 0
+        let screens = outputs.screens()
+        for w in [c1, c2, c3] {
+            let parked_frame = test_frame_of(w)
+            assert !parked_frame.shows_on(screens.view_of())
+        }
+        // Slice 1's windows remain visible and untouched on Slice 1.
+        assert left_frame.contains_center(test_frame_of(l1))
+        assert right_frame.width == 1280
+
+        // HUD event includes each virtual slice's full bounds so capsules center per slice.
+        assert switched.hud is .Some(_)
+        if switched.hud is .Some(hud) {
+            assert hud.displays.len() == 3
+            assert hud.displays[0].screen == test_rect(0, 0, 1280, 1440)
+            assert hud.displays[1].screen == test_rect(1280, 0, 2560, 1440)
+            assert hud.displays[2].screen == test_rect(3840, 0, 1280, 1440)
+        }
+    }
+}

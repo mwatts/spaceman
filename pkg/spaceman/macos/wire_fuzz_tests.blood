@@ -572,6 +572,31 @@ priv fn WireFuzz.build_settings_action(
         wire_write_u8(mut out, raw)
         let option_key = option_key_from_wire(raw) ?? .Both
         .SetShortcutOptionKey { option_key }
+    } else if tag == SM_SETTINGS_CMD_SET_DISPLAY_SPLIT {
+        let selector = WireFuzz.text(mut tape)
+        let enabled = tape.bool()
+        wire_write_str(mut out, selector)
+        wire_write_u8(mut out, if enabled { 1u8 } else { 0u8 })
+        let split: Option<spaceman.DisplaySplit> = if enabled {
+            let split_val = spaceman.DisplaySplit.ultrawide()
+            wire_write_u8(mut out, SM_SETTINGS_SPLIT_HORIZONTAL)
+            wire_write_u8(mut out, split_val.main_slice())
+            wire_write_u8(mut out, split_val.count().to_u8())
+            for j in 0..split_val.count() {
+                wire_write_u8(mut out, split_val.weight(j))
+            }
+            .Some(split_val)
+        } else {
+            .None
+        }
+        .SetDisplaySplit { selector, split }
+    } else if tag == SM_SETTINGS_CMD_SET_DISPLAY_LAYOUT {
+        let selector = WireFuzz.text(mut tape)
+        let raw = tape.pick(3u64).to_u8()
+        wire_write_str(mut out, selector)
+        wire_write_u8(mut out, raw)
+        let mode = settings_display_layout_from_wire(raw) ?? .None
+        .SetDisplayLayout { selector, mode }
     } else {
         .RunSetup
     }

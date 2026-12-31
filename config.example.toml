@@ -65,10 +65,23 @@ outer = 0
 # left = 0
 # right = 0
 
-# Optional per-display gap overrides. Selectors match `[[workspaces]] monitor`: "main",
+# Optional per-display overrides. Selectors match `[[workspaces]] monitor`: "main",
 # "secondary" (the first non-main display), an exact display name, or a UUID from
 # `spaceman displays` (quote names with spaces or dots). Overrides layer from least to most
-# specific (global -> role -> name -> UUID), and an explicit 0 overrides a non-zero value.
+# specific (global -> parent physical display -> role -> name -> ID), and an explicit 0 gap
+# overrides a non-zero value.
+#
+# Physical displays can also be split into 2-4 top-level virtual monitors with `splits`
+# (positive integer weights 1-100), optional `split_axis` ("horizontal" or "vertical"), and
+# optional `split_main` (1-based slice index that inherits main). Virtual monitors get stable
+# IDs `<physical-uuid>#1`, `<physical-uuid>#2`, ... and can each override `layout` and `gaps`.
+# [settings.displays."37D8832A-2D66-02CA-B9F7-8F30A301B230"]
+# splits = [1, 2, 1]
+# split_main = 2
+#
+# [settings.displays."37D8832A-2D66-02CA-B9F7-8F30A301B230#1"]
+# layout = "columns"
+#
 # [settings.displays.secondary.gaps]
 # top = 40
 #

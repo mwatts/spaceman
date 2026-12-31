@@ -36,6 +36,7 @@ pub struct MainHostState {
     priv swipe_mode: spaceman.runtime.SwipeMonitorMode
     priv key_tap_installed: bool
     priv last_config_stamp: Option<std.time.Timestamp>
+    priv config: spaceman.config.Config
     priv last_login_status: Option<std.Result<spaceman.runtime.LoginItemStatus, str>>
     priv in_flight_login_requests: u64
     priv update_status: spaceman.runtime.UiUpdateStatus
@@ -105,6 +106,7 @@ priv fn main_host_state_new(
         swipe_mode: .Off
         key_tap_installed: false
         last_config_stamp: config_stamp
+        config: spaceman.config.Config.default()
         last_login_status: .Some(launch_status.clone())
         in_flight_login_requests: 0u64
         update_status: move update_status
@@ -1201,6 +1203,7 @@ pub struct ProbeOutput {
     pub probe: Option<spaceman.runtime.HostProbe>
     pub hud_style: Option<spaceman.HudStyle>
     pub hud_position: Option<spaceman.HudPosition>
+    pub full_config: Option<spaceman.config.Config> = .None
     pub handled_login_requests: u64
 }
 
@@ -1279,6 +1282,7 @@ priv fn run_probe_loop(
         let now = monotonic_now()
         let stamp = config_modified_at(config_path)
         let loaded_config: Option<spaceman.runtime.SettingsSnapshot> = .None
+        let full_config: Option<spaceman.config.Config> = .None
         let hud_style: Option<spaceman.HudStyle> = .None
         let hud_position: Option<spaceman.HudPosition> = .None
         if probe_state.needs_config(stamp) {
@@ -1286,6 +1290,7 @@ priv fn run_probe_loop(
                 hud_style = .Some(config.hud_style())
                 hud_position = .Some(config.hud_position())
                 loaded_config = .Some(spaceman.runtime.SettingsSnapshot.from_config(config))
+                full_config = .Some(move config)
             }
         }
 
@@ -1312,6 +1317,7 @@ priv fn run_probe_loop(
                 probe: move probe
                 hud_style
                 hud_position
+                full_config: move full_config
                 handled_login_requests: handled
             }
             match results.send(move output) {
@@ -1357,7 +1363,7 @@ priv fn drain_host_probes(
         let .Some(output) = probe_rx.try_recv().ok() else {
             break
         }
-        let ProbeOutput { probe, hud_style, hud_position, handled_login_requests } = move output
+        let ProbeOutput { probe, hud_style, hud_position, full_config, handled_login_requests } = move output
         let next_hud: Option<spaceman.macos.Hud.Config> = match (hud_style, hud_position) {
             (.Some(style), .Some(position)) => .Some(spaceman.macos.Hud.Config {
                 style
@@ -1367,6 +1373,7 @@ priv fn drain_host_probes(
             _ => .None
         }
         let probe_slot: Option<spaceman.runtime.HostProbe> = move probe
+        let config_slot: Option<spaceman.config.Config> = move full_config
         let pushed = state.with_mutex { mut s =>
             s.in_flight_login_requests = std.u64.saturating_sub(
                 s.in_flight_login_requests,
@@ -1376,6 +1383,15 @@ priv fn drain_host_probes(
                 if s.hud_config != candidate {
                     s.hud_config = candidate
                     hud_to_apply = .Some(candidate)
+                }
+            }
+            if config_slot.take() is .Some(next_config) {
+                let splits_changed = s.config.display_splits() != next_config.display_splits()
+                let layouts_changed = s.config.display_layouts() != next_config.display_layouts()
+                s.config = move next_config
+                if splits_changed || layouts_changed {
+                    s.sticky_dirty = true
+                    s.settings.displays_dirty = true
                 }
             }
             if probe_slot.take() is .Some(item) {
@@ -1807,11 +1823,13 @@ pub layer LoopHost.Live(
     }
 
     fn outputs() -> spaceman.runtime.DisplayOutputs fails { spaceman.runtime.LoopHost.Error } {
-        try {
+        let raw = try {
             spaceman.macos.Host.outputs()?
         } catch {
             error => fail error.to_loop_host_error(.Unavailable)
         }
+        let config = state.with_mutex { s => s.config.clone() }
+        raw.apply_virtual_splits(config)
     }
 
     fn display_topology() -> Option<spaceman.runtime.DisplayTopology> {

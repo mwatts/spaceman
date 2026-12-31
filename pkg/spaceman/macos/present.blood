@@ -190,6 +190,7 @@ priv fn present_encode_hud(command: Hud.Command) -> Vec<u8> {
                 }
                 wire_write_u8(mut out, action)
                 wire_write_str(mut out, panel.display_id)
+                wire_write_rect(mut out, panel.screen)
                 wire_write_u8(mut out, if panel.shown { 1u8 } else { 0u8 })
                 wire_write_u8(mut out, if panel.fresh { 1u8 } else { 0u8 })
                 wire_write_u8(mut out, if panel.portrait { 1u8 } else { 0u8 })
@@ -371,6 +372,12 @@ priv fn present_encode_focus_cues(
     wire_write_u8(mut out, dimmed_n.to_u8())
     for i in 0..dimmed_n {
         wire_write_str(mut out, cues.dimmed_displays[i])
+        let screen = if i < cues.dimmed_screens.len() {
+            cues.dimmed_screens[i]
+        } else {
+            spaceman.Rect {}
+        }
+        wire_write_rect(mut out, screen)
     }
     out
 }

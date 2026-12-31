@@ -411,6 +411,14 @@ priv fn ConfigFuzz.check_postcondition(
         .SetMouseFollowsFocus { mode } => after.mouse_follows_focus() == mode
         .SetPauseOnBuiltinDisplay { state } => after.pause_on_builtin_display() == state.is_on()
         .SetLayout { mode } => after.layout() == mode
+        .SetDisplayLayout { selector, mode } => {
+            let expected = spaceman.DisplaySelector.parse(selector.to_str())
+            after.display_layout_for(expected) == mode
+        }
+        .SetDisplaySplit { selector, split } => {
+            let expected = spaceman.DisplaySelector.parse(selector.to_str())
+            after.display_split_for(expected) == split
+        }
         .SetUpdateChannel { channel } => match channel {
             .Some(value) => after.update_channel() == value && after.update_channel_explicit()
             .None => after.update_channel() == .Stable && !after.update_channel_explicit()

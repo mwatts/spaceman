@@ -155,6 +155,9 @@ priv fn write_display_output_json(
         w.key("frame")
         display.frame.write_json(mut w)
         w.field_bool("is_main", display.is_main)
+        if display.physical_id is .Some(physical_id) {
+            w.field_str("physical_id", physical_id)
+        }
     }
 }
 
@@ -270,6 +273,20 @@ priv fn encode_stopped_line(cycles: u64, revision: u64) -> str {
     w.finish()
 }
 
+/// Queries attached displays and expands configured virtual display splits when `config.toml`
+/// can be loaded cleanly.
+priv fn effective_host_outputs() -> spaceman.runtime.DisplayOutputs needs {
+    std.sys.Env,
+    std.sys.Fs,
+    spaceman.macos.Host,
+} fails { spaceman.macos.Error } {
+    let raw = spaceman.macos.Host.outputs()?
+    match try spaceman.store.load_config() {
+        .Ok(config) => raw.apply_virtual_splits(config)
+        .Err(_) => raw
+    }
+}
+
 /// Resolves `config`'s spacing for `output`, querying attached displays only when per-display
 /// gap overrides are configured.
 priv fn resolve_config_spacing(
@@ -280,8 +297,23 @@ priv fn resolve_config_spacing(
         return config.spacing()
     }
     match try spaceman.macos.Host.outputs() {
-        .Ok(outputs) => outputs.spacing_for(config, output)
+        .Ok(raw) => raw.apply_virtual_splits(config).spacing_for(config, output)
         .Err(_) => config.spacing()
+    }
+}
+
+/// Resolves `config`'s layout mode for `output`, querying attached displays only when per-display
+/// layout overrides are configured.
+priv fn resolve_config_layout(
+    config: spaceman.config.Config,
+    output: spaceman.Rect,
+) -> spaceman.LayoutMode needs { spaceman.macos.Host } {
+    if !config.has_display_layouts() {
+        return config.layout()
+    }
+    match try spaceman.macos.Host.outputs() {
+        .Ok(raw) => raw.apply_virtual_splits(config).layout_for(config, output)
+        .Err(_) => config.layout()
     }
 }
 
@@ -296,9 +328,11 @@ priv fn configured_spacing_for(
     }
 }
 
-priv fn configured_layout() -> spaceman.LayoutMode needs { std.sys.Env, std.sys.Fs } {
+priv fn configured_layout_for(
+    output: spaceman.Rect,
+) -> spaceman.LayoutMode needs { std.sys.Env, std.sys.Fs, spaceman.macos.Host } {
     match try spaceman.store.load_config() {
-        .Ok(config) => config.layout()
+        .Ok(config) => resolve_config_layout(config, output)
         .Err(_) => spaceman.LayoutMode.default()
     }
 }
@@ -351,13 +385,15 @@ priv fn capture_snapshot_in_output(
 priv fn capture_main_snapshot(
     cycle: u64,
 ) -> (spaceman.NativeObservation, spaceman.Settings) needs {
+    std.sys.Env,
+    std.sys.Fs,
     spaceman.macos.Host,
     spaceman.macos.Platform,
 } fails { spaceman.macos.Error } {
     if !spaceman.macos.Platform.accessibility_trusted() {
         fail spaceman.macos.Error.new(.PermissionRequired, "Accessibility permission is required")
     }
-    let outputs = spaceman.macos.Host.outputs()?
+    let outputs = effective_host_outputs()?
     let main_frame = outputs.main().frame
     capture_snapshot_in_output(cycle, main_frame)?
 }
@@ -382,6 +418,8 @@ priv fn capture_snapshot_for_window(
     cycle: u64,
     window_id: u32,
 ) -> (spaceman.NativeObservation, spaceman.Settings) needs {
+    std.sys.Env,
+    std.sys.Fs,
     spaceman.macos.Host,
     spaceman.macos.Platform,
 } fails { Error } {
@@ -389,7 +427,7 @@ priv fn capture_snapshot_for_window(
         let list = spaceman.macos.Platform.permission_list_name()
         fail Error { message: "$list permission is required for live snapshots" }
     }
-    let outputs = match try spaceman.macos.Host.outputs() {
+    let outputs = match try effective_host_outputs() {
         .Ok(found) => found
         .Err(error) => fail Error { message: snapshot_error_message(error) }
     }
@@ -447,8 +485,12 @@ priv fn append_absent_applications(
     }
 }
 
-priv fn run_displays() -> str needs { spaceman.macos.Host } fails { Error } {
-    let outputs = match try spaceman.macos.Host.outputs() {
+priv fn run_displays() -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    spaceman.macos.Host,
+} fails { Error } {
+    let outputs = match try effective_host_outputs() {
         .Ok(found) => found
         .Err(error) => fail Error { message: error.to_str() }
     }
@@ -469,7 +511,7 @@ priv fn run_retile(
     }
     let settings = base_settings
         .with_spacing(configured_spacing_for(base_settings.output))
-        .with_layout(configured_layout())
+        .with_layout(configured_layout_for(base_settings.output))
     validate_retile_observation(observation, mode)?
     let engine = spaceman.Engine.default()
     let ticket = engine.begin_cycle()
@@ -530,7 +572,7 @@ priv fn run_watch(
             }
         }
         settings.spacing = configured_spacing_for(settings.output)
-        settings.layout = configured_layout()
+        settings.layout = configured_layout_for(settings.output)
         if initial_window_id is .Some(window_id) {
             let active_scope = match scope.take() {
                 .Some(existing) => existing
@@ -626,7 +668,10 @@ priv fn run_persistent(
             .Some(config) => resolve_config_spacing(config, settings.output)
             .None => spaceman.Spacing.none()
         }
-        settings.layout = layout
+        settings.layout = match loaded_config {
+            .Some(config) => resolve_config_layout(config, settings.output)
+            .None => layout
+        }
         let reconciliation = match try engine.accept(ticket, observation, settings) {
             .Ok(result) => result
             .Err(error) => fail Error { message: "stale synchronous cycle: $error" }

@@ -148,10 +148,12 @@ priv fn hud_for(
 ) -> UiHudEvent {
     let visible = visible_workspaces(runtime, outputs)
     let all_displays = outputs.displays()
+    let all_screens = outputs.screens()
     let count = std.num.min(all_displays.len(), HUD_MAX_DISPLAYS)
     let displays: Vec<UiHudEvent.Display> = []
     for i in 0..count {
         let display = all_displays[i]
+        let screen = if i < all_screens.len() { all_screens[i] } else { display.frame }
         let current = HudMenuSection.current_for_display(visible.view_of(), display.id)
         let display_from: Option<spaceman.WorkspaceId> = match from {
             .Some(origin) if origin != workspace
@@ -171,6 +173,7 @@ priv fn hud_for(
         }
         displays.push(UiHudEvent.Display {
             id: display.id.clone()
+            screen
             visible: current
             from: display_from
             workspaces: move workspaces

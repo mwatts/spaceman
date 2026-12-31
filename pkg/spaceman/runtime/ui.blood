@@ -156,6 +156,8 @@ pub fn UiHudEvent.Workspace.front(entry: UiHudEvent.Workspace) -> Option<view Ui
 pub struct UiHudEvent.Display {
     /// The display's ID, as `DisplayOutput.id` gives it.
     pub id: str
+    /// Full display bounds in global points (top-left origin), or empty to fall back to `NSScreen`.
+    pub screen: spaceman.Rect = spaceman.Rect {}
     pub visible: Option<spaceman.WorkspaceId>
     /// The workspace a switch on this display just left, so the HUD can start from it.
     pub from: Option<spaceman.WorkspaceId>
@@ -342,6 +344,8 @@ pub struct UiFocusBorder {
 pub struct UiFocusCues {
     pub border: Option<UiFocusBorder> = .None
     pub dimmed_displays: Vec<str> = []
+    /// Full global bounds parallel to `dimmed_displays` (empty entries fall back to `NSScreen`).
+    pub dimmed_screens: Vec<spaceman.Rect> = []
 }
 
 pub fn UiFocusCues.default() -> UiFocusCues {

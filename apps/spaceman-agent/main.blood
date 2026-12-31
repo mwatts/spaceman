@@ -570,7 +570,10 @@ priv fn run_agent_with_log(
     recover_command_tab_at_startup(paths)
     let initial_outputs: Option<spaceman.runtime.DisplayOutputs> =
         if workspace_state.is_none() && !parked.is_empty() {
-            (try spaceman.macos.Host.outputs()).ok()
+            match (try spaceman.macos.Host.outputs()).ok() {
+                .Some(raw) => .Some(raw.apply_virtual_splits(config))
+                .None => .None
+            }
         } else {
             .None
         }
@@ -645,6 +648,7 @@ priv fn run_agent_with_log(
         build_version,
         now,
     )
+    initial_main_state.config = config.clone()
     initial_main_state.settings.update_channel = update_channel
     let main_state = std.sync.Shared.new_mutex<MainHostState>(move initial_main_state)
 

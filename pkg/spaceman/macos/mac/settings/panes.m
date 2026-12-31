@@ -1070,12 +1070,444 @@ static NSString *sm_display_short(SmSettingsDisplay *d) {
     return d.label.length > 0 ? d.label : sm_display_name(d);
 }
 
+#define SM_WS_ROW_H    42.0
+#define SM_WS_BADGE    24.0
+#define SM_WS_LEAD     (SM_DS_ROW_PX + SM_WS_BADGE + 12.0)
+/* Launch apps share one column just past the longest usual title ("Workspace 10"). */
+#define SM_WS_APPS_X   (SM_WS_LEAD + 98.0)
+#define SM_WS_ICON     18.0
+#define SM_WS_ICON_GAP 4.0
+
+static void sm_draw_workspace_badge(CGContextRef ctx, NSRect badge, NSString *label, BOOL active, SmSettingsPalette pal);
+
 static BOOL sm_emit_workspace_monitor(uint8_t raw, NSString *selector) {
     SmBuf b;
     sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_WORKSPACE_MONITOR);
     sm_buf_put_u8(&b, raw);
     sm_settings_buf_put_nsstring(&b, selector);
     return sm_settings_buf_send(&b) ? YES : NO;
+}
+
+static BOOL sm_emit_display_layout(NSString *selector, uint8_t mode) {
+    SmBuf b;
+    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_DISPLAY_LAYOUT);
+    sm_settings_buf_put_nsstring(&b, selector);
+    sm_buf_put_u8(&b, mode);
+    return sm_settings_buf_send(&b) ? YES : NO;
+}
+
+static BOOL sm_emit_display_split(
+    NSString *selector, BOOL enabled, uint8_t axis, uint8_t main_slice,
+    const uint8_t *weights, uint8_t count
+) {
+    SmBuf b;
+    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_DISPLAY_SPLIT);
+    sm_settings_buf_put_nsstring(&b, selector);
+    sm_buf_put_u8(&b, enabled ? 1u : 0u);
+    if (enabled) {
+        sm_buf_put_u8(&b, axis);
+        sm_buf_put_u8(&b, main_slice);
+        sm_buf_put_u8(&b, count);
+        for (uint8_t i = 0; i < count; i++) {
+            sm_buf_put_u8(&b, weights[i]);
+        }
+    }
+    return sm_settings_buf_send(&b) ? YES : NO;
+}
+
+static NSInteger sm_split_preset_index(SmSettingsPhysicalDisplay *p) {
+    if (!p.hasSplit) {
+        return 0;
+    }
+    NSUInteger n = p.slices.count;
+    if (n == 2 && p.slices[0].weight == 1 && p.slices[1].weight == 1) {
+        return 1;
+    }
+    if (n == 3 && p.slices[0].weight == 1 && p.slices[1].weight == 1 && p.slices[2].weight == 1) {
+        return 2;
+    }
+    if (n == 3 && p.slices[0].weight == 1 && p.slices[1].weight == 2 && p.slices[2].weight == 1) {
+        return 3;
+    }
+    if (n == 4 && p.slices[0].weight == 1 && p.slices[1].weight == 1
+        && p.slices[2].weight == 1 && p.slices[3].weight == 1) {
+        return 4;
+    }
+    return -1;
+}
+
+static NSString *sm_split_ratio_summary(SmSettingsPhysicalDisplay *p) {
+    if (!p.hasSplit || p.slices.count == 0) {
+        return nil;
+    }
+    NSMutableArray<NSString *> *parts = [[NSMutableArray alloc] initWithCapacity:p.slices.count];
+    for (SmSettingsPhysicalSlice *s in p.slices) {
+        [parts addObject:[NSString stringWithFormat:@"%u", (unsigned)s.weight]];
+    }
+    return [parts componentsJoinedByString:@":"];
+}
+
+static NSString *sm_layout_short_name(uint8_t mode) {
+    return mode == SM_SETTINGS_LAYOUT_COLUMNS ? @"Columns" : @"Dwindle";
+}
+
+/* Computes exact slice span matching `Rect.partition_weights` in `geometry.blood`. */
+static int32_t sm_split_slice_extent(
+    int32_t total_extent, NSArray<SmSettingsPhysicalSlice *> *slices, NSUInteger index
+) {
+    uint64_t total_weight = 0;
+    for (SmSettingsPhysicalSlice *s in slices) {
+        total_weight += (uint64_t)s.weight;
+    }
+    if (total_weight == 0 || index >= slices.count) {
+        return total_extent;
+    }
+    uint64_t before = 0;
+    for (NSUInteger i = 0; i < index; i++) {
+        before += (uint64_t)slices[i].weight;
+    }
+    uint64_t after = before + (uint64_t)slices[index].weight;
+    int32_t start = (int32_t)(((int64_t)total_extent * (int64_t)before) / (int64_t)total_weight);
+    int32_t end = (index + 1 == slices.count)
+        ? total_extent
+        : (int32_t)(((int64_t)total_extent * (int64_t)after) / (int64_t)total_weight);
+    return end - start;
+}
+
+static void sm_build_virtual_display_preview(
+    SmSettingsPaneView *v, SmSettingsPhysicalDisplay *p, NSUInteger display_index
+) {
+    CGFloat stageH = 152.0;
+    NSRect row = sm_b_row(v, stageH);
+    CGFloat ar = fmin(fmax((CGFloat)MAX(p.width, 1) / (CGFloat)MAX(p.height, 1), 1.35), 3.6);
+    CGFloat maxW = row.size.width - 44.0;
+    CGFloat bezelH = fmin(98.0, floor(maxW / ar));
+    CGFloat bezelW = floor(bezelH * ar);
+    CGFloat k = bezelH / 128.0;
+    CGFloat groupH = bezelH + SM_MINI_STAND_H * k + 10.0 + SM_STAGE_CAPTION_H;
+    CGFloat x0 = floor(NSMidX(row) - bezelW / 2.0);
+    CGFloat y0 = floor(NSMidY(row) - groupH / 2.0) + 1.0;
+    NSRect bezel = NSMakeRect(x0, y0, bezelW, bezelH);
+    CGFloat captionY = y0 + groupH - SM_STAGE_CAPTION_H;
+
+    NSString *ratio = sm_split_ratio_summary(p);
+    NSString *captionDetail = ratio.length > 0
+        ? [NSString stringWithFormat:@"%d × %d · %lu virtual (%@)",
+            p.width, p.height, (unsigned long)p.slices.count, ratio]
+        : [NSString stringWithFormat:@"%d × %d · Single display", p.width, p.height];
+
+    /* Compute interactive zone hit targets in view coordinates when split on main display. */
+    CGFloat inset = sm_snap_half(fmax(4.5 * k, 2.5));
+    NSRect screenRect = NSInsetRect(bezel, inset, inset);
+    CGFloat bar = sm_snap_half(fmax(6.5 * k, 4.0));
+    NSRect usableRect = NSMakeRect(
+        screenRect.origin.x, screenRect.origin.y + bar,
+        screenRect.size.width, fmax(screenRect.size.height - bar, 0.0)
+    );
+    if (p.hasSplit && p.isMain && p.slices.count >= 2) {
+        uint64_t totalW = 0;
+        for (SmSettingsPhysicalSlice *s in p.slices) {
+            totalW += (uint64_t)s.weight;
+        }
+        if (totalW > 0) {
+            CGFloat cursor = 0.0;
+            uint64_t cum = 0;
+            BOOL horiz = p.splitAxis == SM_SETTINGS_SPLIT_HORIZONTAL;
+            CGFloat span = horiz ? usableRect.size.width : usableRect.size.height;
+            for (NSUInteger j = 0; j < p.slices.count; j++) {
+                cum += (uint64_t)p.slices[j].weight;
+                CGFloat end = (j + 1 == p.slices.count) ? span : (span * (CGFloat)cum / (CGFloat)totalW);
+                NSRect zoneHit = horiz
+                    ? NSMakeRect(usableRect.origin.x + cursor, usableRect.origin.y, end - cursor, usableRect.size.height)
+                    : NSMakeRect(usableRect.origin.x, usableRect.origin.y + cursor, usableRect.size.width, end - cursor);
+                cursor = end;
+                uint8_t targetMain = (uint8_t)(j + 1);
+                NSString *hitKey = [NSString stringWithFormat:@"vd.%lu.zone.%lu", (unsigned long)display_index, (unsigned long)j];
+                SmSettingsHit *hit = [v addHit:zoneHit key:hitKey click:^(SmSettingsPaneView *pv) {
+                    SM_SETTINGS_UNUSED(pv);
+                    if (p.splitMain == targetMain) {
+                        return;
+                    }
+                    uint8_t weights[4] = { 1, 1, 1, 1 };
+                    uint8_t count = (uint8_t)MIN(p.slices.count, (NSUInteger)4);
+                    for (uint8_t i = 0; i < count; i++) {
+                        weights[i] = p.slices[i].weight;
+                    }
+                    (void)sm_emit_display_split(p.displayId, YES, p.splitAxis, targetMain, weights, count);
+                }];
+                hit.tooltip = (p.splitMain == targetMain)
+                    ? @"Main virtual display"
+                    : @"Click to make this the main virtual display";
+            }
+        }
+    }
+
+    [v addNode:row draw:^(SmSettingsPaneView *pv, CGContextRef ctx) {
+        SmSettingsPalette pal = pv.pal;
+        CGFloat scale = pv.shadowScale;
+        sm_draw_mini_display(ctx, bezel, k, pal, scale, ^(NSRect usable) {
+            NSRect area = NSInsetRect(usable, 4.0, 4.0);
+            if (!p.hasSplit || p.slices.count < 2) {
+                SmDrawColor fill = pal.is_light ? sm_draw_white(0.55) : sm_draw_white(0.10);
+                sm_settings_fill_round(ctx, area, 4.0, fill);
+                sm_settings_stroke_inside(ctx, area, 4.0, sm_settings_pixel(ctx), sm_draw_white(pal.is_light ? 0.80 : 0.22));
+                NSString *label = sm_layout_short_name(p.effectiveLayout);
+                sm_settings_text(label, sm_settings_font(10.5, NSFontWeightMedium),
+                    pal.is_light ? sm_draw_black(0.70) : sm_draw_white(0.86), area, SmSettingsAlignCenter);
+                return;
+            }
+            uint64_t totalW = 0;
+            for (SmSettingsPhysicalSlice *s in p.slices) {
+                totalW += (uint64_t)s.weight;
+            }
+            if (totalW == 0) {
+                return;
+            }
+            BOOL horiz = p.splitAxis == SM_SETTINGS_SPLIT_HORIZONTAL;
+            CGFloat gap = 3.0;
+            CGFloat totalSpan = (horiz ? area.size.width : area.size.height) - gap * (CGFloat)(p.slices.count - 1);
+            CGFloat cursor = 0.0;
+            uint64_t cum = 0;
+            for (NSUInteger j = 0; j < p.slices.count; j++) {
+                SmSettingsPhysicalSlice *s = p.slices[j];
+                cum += (uint64_t)s.weight;
+                CGFloat end = (j + 1 == p.slices.count) ? totalSpan : (totalSpan * (CGFloat)cum / (CGFloat)totalW);
+                CGFloat len = fmax(end - cursor, 8.0);
+                NSRect zr = horiz
+                    ? NSMakeRect(area.origin.x + cursor + gap * (CGFloat)j, area.origin.y, len, area.size.height)
+                    : NSMakeRect(area.origin.x, area.origin.y + cursor + gap * (CGFloat)j, area.size.width, len);
+                cursor = end;
+
+                BOOL isMainZone = p.isMain && ((NSUInteger)p.splitMain == j + 1);
+                NSString *hitKey = [NSString stringWithFormat:@"vd.%lu.zone.%lu", (unsigned long)display_index, (unsigned long)j];
+                SmSettingsInteract fx = [pv interact:hitKey];
+                SmDrawColor fill = isMainZone
+                    ? sm_settings_alpha(pal.accent, pal.is_light ? 0.30 : 0.34)
+                    : (pal.is_light ? sm_draw_white(fx != SmSettingsInteractIdle ? 0.72 : 0.56)
+                                    : sm_draw_white(fx != SmSettingsInteractIdle ? 0.20 : 0.12));
+                SmDrawColor rim = isMainZone
+                    ? sm_settings_alpha(pal.accent, 0.90)
+                    : sm_draw_white(pal.is_light ? 0.85 : 0.28);
+                sm_settings_fill_round(ctx, zr, 4.0, fill);
+                sm_settings_stroke_inside(ctx, zr, 4.0, isMainZone ? 1.25 : sm_settings_pixel(ctx), rim);
+
+                NSString *num = [NSString stringWithFormat:@"%lu", (unsigned long)(j + 1)];
+                NSString *modeStr = sm_layout_short_name(s.effectiveLayout);
+                SmDrawColor primaryInk = pal.is_light ? sm_draw_black(0.84) : sm_draw_white(0.94);
+                SmDrawColor secondaryInk = pal.is_light ? sm_draw_black(0.58) : sm_draw_white(0.72);
+                if (zr.size.height >= 36.0 && zr.size.width >= 44.0) {
+                    NSString *topText = isMainZone ? [NSString stringWithFormat:@"%@ · Main", num] : num;
+                    sm_settings_text(topText, sm_settings_tabular_font(10.5, NSFontWeightSemibold), primaryInk,
+                        NSMakeRect(zr.origin.x + 2.0, NSMidY(zr) - 14.0, zr.size.width - 4.0, 14.0), SmSettingsAlignCenter);
+                    sm_settings_text(modeStr, sm_settings_font(9.5, NSFontWeightMedium), secondaryInk,
+                        NSMakeRect(zr.origin.x + 2.0, NSMidY(zr) + 1.0, zr.size.width - 4.0, 13.0), SmSettingsAlignCenter);
+                } else {
+                    sm_settings_text(num, sm_settings_tabular_font(10.0, NSFontWeightSemibold), primaryInk,
+                        zr, SmSettingsAlignCenter);
+                }
+            }
+        });
+        sm_draw_stage_caption(p.name, captionDetail,
+            NSMakeRect(row.origin.x + 12.0, captionY, row.size.width - 24.0, SM_STAGE_CAPTION_H), pal);
+    }];
+}
+
+static void sm_build_virtual_displays_card(SmSettingsPaneView *v) {
+    SmSettingsModel *m = v.model;
+    if (m.physicalDisplays.count == 0) {
+        return;
+    }
+    CGFloat top = sm_b_begin_card(v, @"Virtual displays");
+    NSArray<NSString *> *presetLabels = @[ @"Off", @"Halves", @"Thirds", @"1:2:1", @"4-way" ];
+    NSArray<NSString *> *axisLabels = @[ @"Columns", @"Rows" ];
+    NSArray<NSString *> *layoutLabels = @[ @"Default", @"Dwindle", @"Columns" ];
+    CGFloat presetW = sm_settings_segmented_w(presetLabels, SmSettingsSegmentQuiet);
+    CGFloat axisW = sm_settings_segmented_w(axisLabels, SmSettingsSegmentQuiet);
+    CGFloat layoutW = sm_settings_segmented_w(layoutLabels, SmSettingsSegmentQuiet);
+
+    for (NSUInteger i = 0; i < m.physicalDisplays.count; i++) {
+        SmSettingsPhysicalDisplay *p = m.physicalDisplays[i];
+        BOOL showPreview = p.hasSplit || p.width >= 2000;
+        if (showPreview) {
+            sm_build_virtual_display_preview(v, p, i);
+        }
+
+        v.separatorInset = SM_DS_ROW_PX + SM_DS_ROW_ICON_W;
+        NSString *ratio = sm_split_ratio_summary(p);
+        NSString *sub = ratio.length > 0
+            ? [NSString stringWithFormat:@"%d × %d · Ratio %@", p.width, p.height, ratio]
+            : [NSString stringWithFormat:@"%d × %d · Split into virtual monitors", p.width, p.height];
+        NSRect splitRow = sm_b_row(v, SM_DS_DESC_ROW_H);
+        if (i == 0) {
+            sm_b_anchor(v, @"virtual-displays", NSMakeRect(v.columnX, top, v.columnW, SM_DS_DESC_ROW_H));
+        }
+        sm_b_row_text(v, splitRow, p.isBuiltin ? @"laptopcomputer" : @"display",
+            p.name.length > 0 ? p.name : @"Display", sub, SmSettingsInkSecondary, presetW + 12.0);
+        NSString *presetKey = [NSString stringWithFormat:@"vd.%lu.preset", (unsigned long)i];
+        sm_b_segmented_in(v, sm_b_trailing(splitRow, presetW, SM_DS_SEG_QUIET_H), splitRow, presetKey,
+            presetLabels, SmSettingsSegmentQuiet, sm_split_preset_index(p),
+            ^BOOL(SmSettingsPaneView *pv, NSInteger index) {
+                SM_SETTINGS_UNUSED(pv);
+                uint8_t axis = p.hasSplit ? p.splitAxis : (uint8_t)SM_SETTINGS_SPLIT_HORIZONTAL;
+                if (index == 0) {
+                    return sm_emit_display_split(p.displayId, NO, axis, 1u, NULL, 0u);
+                }
+                if (index == 1) {
+                    const uint8_t w[2] = { 1u, 1u };
+                    return sm_emit_display_split(p.displayId, YES, axis, 1u, w, 2u);
+                }
+                if (index == 2) {
+                    const uint8_t w[3] = { 1u, 1u, 1u };
+                    return sm_emit_display_split(p.displayId, YES, axis, 1u, w, 3u);
+                }
+                if (index == 3) {
+                    const uint8_t w[3] = { 1u, 2u, 1u };
+                    return sm_emit_display_split(p.displayId, YES, axis, p.isMain ? 2u : 1u, w, 3u);
+                }
+                if (index == 4) {
+                    const uint8_t w[4] = { 1u, 1u, 1u, 1u };
+                    return sm_emit_display_split(p.displayId, YES, axis, 1u, w, 4u);
+                }
+                return NO;
+            });
+
+        if (!p.hasSplit) {
+            if (m.physicalDisplays.count > 1 || p.layoutOverride != SM_SETTINGS_DISPLAY_LAYOUT_DEFAULT) {
+                NSRect lRow = sm_b_row(v, SM_DS_ROW_H);
+                sm_b_row_text(v, lRow, @"rectangle.3.group", @"Tiling layout", nil,
+                    SmSettingsInkSecondary, layoutW + 12.0);
+                NSString *lKey = [NSString stringWithFormat:@"vd.%lu.layout", (unsigned long)i];
+                sm_b_segmented_in(v, sm_b_trailing(lRow, layoutW, SM_DS_SEG_QUIET_H), lRow, lKey,
+                    layoutLabels, SmSettingsSegmentQuiet, (NSInteger)p.layoutOverride,
+                    ^BOOL(SmSettingsPaneView *pv, NSInteger index) {
+                        SM_SETTINGS_UNUSED(pv);
+                        if (index < 0 || index > 2) {
+                            return NO;
+                        }
+                        return sm_emit_display_layout(p.displayId, (uint8_t)index);
+                    });
+            }
+            continue;
+        }
+
+        /* Orientation row for active split. */
+        NSRect axisRow = sm_b_row(v, SM_DS_ROW_H);
+        sm_b_row_text(v, axisRow,
+            p.splitAxis == SM_SETTINGS_SPLIT_VERTICAL ? @"rectangle.split.1x2" : @"rectangle.split.2x1",
+            @"Split direction", nil, SmSettingsInkSecondary, axisW + 12.0);
+        NSString *axisKey = [NSString stringWithFormat:@"vd.%lu.axis", (unsigned long)i];
+        sm_b_segmented_in(v, sm_b_trailing(axisRow, axisW, SM_DS_SEG_QUIET_H), axisRow, axisKey,
+            axisLabels, SmSettingsSegmentQuiet, (NSInteger)p.splitAxis,
+            ^BOOL(SmSettingsPaneView *pv, NSInteger index) {
+                SM_SETTINGS_UNUSED(pv);
+                if (index < 0 || index > 1) {
+                    return NO;
+                }
+                uint8_t weights[4] = { 1, 1, 1, 1 };
+                uint8_t count = (uint8_t)MIN(p.slices.count, (NSUInteger)4);
+                for (uint8_t k = 0; k < count; k++) {
+                    weights[k] = p.slices[k].weight;
+                }
+                return sm_emit_display_split(p.displayId, YES, (uint8_t)index, p.splitMain, weights, count);
+            });
+
+        /* Per-zone rows: size, weight stepper, optional Main button, and per-zone layout override. */
+        for (NSUInteger j = 0; j < p.slices.count; j++) {
+            SmSettingsPhysicalSlice *s = p.slices[j];
+            BOOL isMainZone = p.isMain && ((NSUInteger)p.splitMain == j + 1);
+            BOOL horiz = p.splitAxis == SM_SETTINGS_SPLIT_HORIZONTAL;
+            int32_t zw = horiz ? sm_split_slice_extent(p.width, p.slices, j) : p.width;
+            int32_t zh = horiz ? p.height : sm_split_slice_extent(p.height, p.slices, j);
+
+            v.separatorInset = SM_WS_LEAD;
+            NSRect zRow = sm_b_row(v, SM_DS_DESC_ROW_H);
+            CGFloat right = NSMaxX(zRow) - SM_DS_ROW_PX;
+
+            NSString *zoneSelector = [NSString stringWithFormat:@"%@#%lu", p.displayId, (unsigned long)(j + 1)];
+            NSString *zLayoutKey = [NSString stringWithFormat:@"vd.%lu.z.%lu.layout", (unsigned long)i, (unsigned long)j];
+            NSRect layoutRect = NSMakeRect(right - layoutW, NSMidY(zRow) - SM_DS_SEG_QUIET_H / 2.0, layoutW, SM_DS_SEG_QUIET_H);
+            sm_b_segmented_in(v, layoutRect, zRow, zLayoutKey, layoutLabels, SmSettingsSegmentQuiet,
+                (NSInteger)s.layoutOverride, ^BOOL(SmSettingsPaneView *pv, NSInteger index) {
+                    SM_SETTINGS_UNUSED(pv);
+                    if (index < 0 || index > 2) {
+                        return NO;
+                    }
+                    return sm_emit_display_layout(zoneSelector, (uint8_t)index);
+                });
+            right -= layoutW + 8.0;
+
+            /* Compact weight stepper buttons (`-` / `+`). */
+            CGFloat stepW = 24.0;
+            NSRect plusRect = NSMakeRect(right - stepW, NSMidY(zRow) - SM_DS_BUTTON_H / 2.0, stepW, SM_DS_BUTTON_H);
+            NSRect minusRect = NSMakeRect(plusRect.origin.x - stepW - 4.0, plusRect.origin.y, stepW, SM_DS_BUTTON_H);
+            NSString *plusKey = [NSString stringWithFormat:@"vd.%lu.z.%lu.plus", (unsigned long)i, (unsigned long)j];
+            NSString *minusKey = [NSString stringWithFormat:@"vd.%lu.z.%lu.minus", (unsigned long)i, (unsigned long)j];
+            (void)sm_b_button(v, plusRect, plusKey, nil, @"+", SmSettingsButtonQuiet, ^(SmSettingsPaneView *pv) {
+                SM_SETTINGS_UNUSED(pv);
+                if (s.weight >= 10u) {
+                    return;
+                }
+                uint8_t weights[4] = { 1, 1, 1, 1 };
+                uint8_t count = (uint8_t)MIN(p.slices.count, (NSUInteger)4);
+                for (uint8_t k = 0; k < count; k++) {
+                    weights[k] = p.slices[k].weight;
+                }
+                weights[j] = (uint8_t)(s.weight + 1u);
+                (void)sm_emit_display_split(p.displayId, YES, p.splitAxis, p.splitMain, weights, count);
+            });
+            (void)sm_b_button(v, minusRect, minusKey, nil, @"-", SmSettingsButtonQuiet, ^(SmSettingsPaneView *pv) {
+                SM_SETTINGS_UNUSED(pv);
+                if (s.weight <= 1u) {
+                    return;
+                }
+                uint8_t weights[4] = { 1, 1, 1, 1 };
+                uint8_t count = (uint8_t)MIN(p.slices.count, (NSUInteger)4);
+                for (uint8_t k = 0; k < count; k++) {
+                    weights[k] = p.slices[k].weight;
+                }
+                weights[j] = (uint8_t)(s.weight - 1u);
+                (void)sm_emit_display_split(p.displayId, YES, p.splitAxis, p.splitMain, weights, count);
+            });
+            right = minusRect.origin.x - 8.0;
+
+            if (p.isMain && !isMainZone) {
+                CGFloat mainBtnW = 46.0;
+                NSRect mainRect = NSMakeRect(right - mainBtnW, NSMidY(zRow) - SM_DS_BUTTON_H / 2.0, mainBtnW, SM_DS_BUTTON_H);
+                NSString *mainKey = [NSString stringWithFormat:@"vd.%lu.z.%lu.main", (unsigned long)i, (unsigned long)j];
+                uint8_t targetMain = (uint8_t)(j + 1);
+                (void)sm_b_button(v, mainRect, mainKey, nil, @"Main", SmSettingsButtonQuiet, ^(SmSettingsPaneView *pv) {
+                    SM_SETTINGS_UNUSED(pv);
+                    uint8_t weights[4] = { 1, 1, 1, 1 };
+                    uint8_t count = (uint8_t)MIN(p.slices.count, (NSUInteger)4);
+                    for (uint8_t k = 0; k < count; k++) {
+                        weights[k] = p.slices[k].weight;
+                    }
+                    (void)sm_emit_display_split(p.displayId, YES, p.splitAxis, targetMain, weights, count);
+                });
+                right = mainRect.origin.x - 8.0;
+            }
+
+            NSString *badgeLabel = [NSString stringWithFormat:@"%lu", (unsigned long)(j + 1)];
+            NSString *zTitle = isMainZone
+                ? [NSString stringWithFormat:@"Zone %lu · Main", (unsigned long)(j + 1)]
+                : [NSString stringWithFormat:@"Zone %lu", (unsigned long)(j + 1)];
+            NSString *zSub = [NSString stringWithFormat:@"%d × %d · Weight %u", zw, zh, (unsigned)s.weight];
+            CGFloat textX = zRow.origin.x + SM_WS_LEAD;
+            CGFloat textW = fmax(right - textX, 0.0);
+            CGFloat topY = zRow.origin.y + (zRow.size.height - SM_DS_TEXT_H) / 2.0;
+            [v addNode:zRow draw:^(SmSettingsPaneView *pv, CGContextRef ctx) {
+                SmSettingsPalette pal = pv.pal;
+                sm_draw_workspace_badge(ctx,
+                    NSMakeRect(zRow.origin.x + SM_DS_ROW_PX, NSMidY(zRow) - SM_WS_BADGE / 2.0, SM_WS_BADGE, SM_WS_BADGE),
+                    badgeLabel, isMainZone, pal);
+                sm_settings_text(zTitle, sm_settings_font(13.0, NSFontWeightMedium), pal.label_primary,
+                    NSMakeRect(textX, topY, textW, SM_DS_TITLE_H), SmSettingsAlignLeft);
+                sm_settings_text(zSub, sm_settings_tabular_font(12.0, NSFontWeightRegular), pal.label_secondary,
+                    NSMakeRect(textX, topY + SM_DS_DETAIL_DY, textW, SM_DS_DETAIL_H), SmSettingsAlignLeft);
+            }];
+        }
+    }
+    sm_b_end_card(v);
 }
 
 static void sm_workspace_launch_menu(SmSettingsPaneView *v, SmSettingsWorkspace *ws, NSRect anchor) {
@@ -1161,14 +1593,6 @@ static void sm_workspace_display_menu(
     }
     [v popUpMenu:menu inRect:anchor];
 }
-
-#define SM_WS_ROW_H    42.0
-#define SM_WS_BADGE    24.0
-#define SM_WS_LEAD     (SM_DS_ROW_PX + SM_WS_BADGE + 12.0)
-/* Launch apps share one column just past the longest usual title ("Workspace 10"). */
-#define SM_WS_APPS_X   (SM_WS_LEAD + 98.0)
-#define SM_WS_ICON     18.0
-#define SM_WS_ICON_GAP 4.0
 
 /* "Opens Mail", or just the names when there are several. */
 static NSString *sm_launch_names(NSArray<NSString *> *launches) {
@@ -1433,6 +1857,8 @@ static void sm_settings_build_workspaces(SmSettingsPaneView *v) {
         });
     sm_b_anchor(v, @"per-display-workspaces", pdRow);
     sm_b_end_card(v);
+
+    sm_build_virtual_displays_card(v);
 
     if (m.workspaces.count == 0) {
         sm_b_begin_card(v, @"Workspaces");

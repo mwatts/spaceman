@@ -158,18 +158,21 @@ priv fn focus_cues_with(
             (focus_cues_history_display(runtime, visible.view_of()), .None)
         }
 
-    let managed_display_ids: Vec<str> = []
-    for display in all_displays {
+    let managed_displays: Vec<(str, spaceman.Rect)> = []
+    for i in 0..pair_count {
+        let display = all_displays[i]
         if runtime.scope.manages_selector(outputs.selector_for(display)) {
-            managed_display_ids.push(display.id.clone())
+            managed_displays.push((display.id.clone(), screens[i]))
         }
     }
     let dimmed_displays: Vec<str> = []
-    if labs.dim_inactive_displays && managed_display_ids.len() >= 2 {
+    let dimmed_screens: Vec<spaceman.Rect> = []
+    if labs.dim_inactive_displays && managed_displays.len() >= 2 {
         if active_display_id is .Some(active) {
-            for id in move managed_display_ids {
+            for (id, screen) in move managed_displays {
                 if id != active {
                     dimmed_displays.push(move id)
+                    dimmed_screens.push(screen)
                 }
             }
         }
@@ -178,6 +181,7 @@ priv fn focus_cues_with(
     UiFocusCues {
         border: move border
         dimmed_displays: move dimmed_displays
+        dimmed_screens: move dimmed_screens
     }
 }
 

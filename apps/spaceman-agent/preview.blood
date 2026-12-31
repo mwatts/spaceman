@@ -5,7 +5,7 @@
 /// referencing user files, titles, or `AXDocument` values.
 namespace spaceman_agent
 
-priv const PREVIEW_SCENE_NAMES: [str; 49] = [
+priv const PREVIEW_SCENE_NAMES: [str; 51] = [
     "status-full",
     "status-compact",
     "status-paused",
@@ -35,6 +35,8 @@ priv const PREVIEW_SCENE_NAMES: [str; 49] = [
     "settings-layout-light",
     "settings-layout-single",
     "settings-workspaces",
+    "settings-workspaces-virtual",
+    "settings-workspaces-virtual-light",
     "settings-rules",
     "settings-rules-dense",
     "settings-rules-filter",
@@ -1003,6 +1005,139 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
         .Some(preview_settings_spec(.Layout, move snapshot))
     } else if name == "settings-workspaces" {
         .Some(preview_settings_spec(.Workspaces, preview_settings_base_snapshot()))
+    } else if name == "settings-workspaces-virtual" {
+        let snapshot = preview_settings_base_snapshot()
+        snapshot.per_display_workspaces = true
+        snapshot.displays = [
+            spaceman.macos.SettingsWindow.Display {
+                selector: "main"
+                label: "Main"
+                title: "Main display"
+                caption: "Dell U4025QW (2 from left)"
+                is_builtin: false
+                connected: true
+                width: 2560
+                height: 1415
+            },
+            spaceman.macos.SettingsWindow.Display {
+                selector: "secondary"
+                label: "Secondary"
+                title: "Dell U4025QW (1 from left)"
+                caption: "Dell U4025QW (1)"
+                is_builtin: false
+                connected: true
+                width: 1280
+                height: 1415
+            },
+            spaceman.macos.SettingsWindow.Display {
+                selector: "UW-PREVIEW-UUID#3"
+                label: "Display 3"
+                title: "Dell U4025QW (3 from left)"
+                caption: "Dell U4025QW (3)"
+                is_builtin: false
+                connected: true
+                width: 1280
+                height: 1415
+            },
+        ]
+        snapshot.physical_displays = [
+            spaceman.macos.SettingsWindow.PhysicalDisplay {
+                id: "UW-PREVIEW-UUID"
+                name: "Dell U4025QW"
+                width: 5120
+                height: 1415
+                is_main: true
+                is_builtin: false
+                layout_override: .None
+                effective_layout: .Dwindle
+                split: .Some(spaceman.DisplaySplit.ultrawide())
+                slices: [
+                    spaceman.macos.SettingsWindow.PhysicalSlice {
+                        weight: 1u8
+                        layout_override: .Some(.Columns)
+                        effective_layout: .Columns
+                    },
+                    spaceman.macos.SettingsWindow.PhysicalSlice {
+                        weight: 2u8
+                        layout_override: .None
+                        effective_layout: .Dwindle
+                    },
+                    spaceman.macos.SettingsWindow.PhysicalSlice {
+                        weight: 1u8
+                        layout_override: .Some(.Columns)
+                        effective_layout: .Columns
+                    },
+                ]
+            },
+        ]
+        .Some(preview_settings_spec(.Workspaces, move snapshot))
+    } else if name == "settings-workspaces-virtual-light" {
+        let snapshot = preview_settings_base_snapshot()
+        snapshot.appearance = .Light
+        snapshot.per_display_workspaces = true
+        snapshot.displays = [
+            spaceman.macos.SettingsWindow.Display {
+                selector: "main"
+                label: "Main"
+                title: "Main display"
+                caption: "Dell U4025QW (2 from left)"
+                is_builtin: false
+                connected: true
+                width: 2560
+                height: 1415
+            },
+            spaceman.macos.SettingsWindow.Display {
+                selector: "secondary"
+                label: "Secondary"
+                title: "Dell U4025QW (1 from left)"
+                caption: "Dell U4025QW (1)"
+                is_builtin: false
+                connected: true
+                width: 1280
+                height: 1415
+            },
+            spaceman.macos.SettingsWindow.Display {
+                selector: "UW-PREVIEW-UUID#3"
+                label: "Display 3"
+                title: "Dell U4025QW (3 from left)"
+                caption: "Dell U4025QW (3)"
+                is_builtin: false
+                connected: true
+                width: 1280
+                height: 1415
+            },
+        ]
+        snapshot.physical_displays = [
+            spaceman.macos.SettingsWindow.PhysicalDisplay {
+                id: "UW-PREVIEW-UUID"
+                name: "Dell U4025QW"
+                width: 5120
+                height: 1415
+                is_main: true
+                is_builtin: false
+                layout_override: .None
+                effective_layout: .Dwindle
+                split: .Some(spaceman.DisplaySplit.ultrawide())
+                slices: [
+                    spaceman.macos.SettingsWindow.PhysicalSlice {
+                        weight: 1u8
+                        layout_override: .Some(.Columns)
+                        effective_layout: .Columns
+                    },
+                    spaceman.macos.SettingsWindow.PhysicalSlice {
+                        weight: 2u8
+                        layout_override: .None
+                        effective_layout: .Dwindle
+                    },
+                    spaceman.macos.SettingsWindow.PhysicalSlice {
+                        weight: 1u8
+                        layout_override: .Some(.Columns)
+                        effective_layout: .Columns
+                    },
+                ]
+            },
+        ]
+        .Some(preview_settings_spec(.Workspaces, move snapshot))
     } else if name == "settings-rules" {
         .Some(preview_settings_spec(.Rules, preview_settings_base_snapshot()))
     } else if name == "settings-rules-dense" {

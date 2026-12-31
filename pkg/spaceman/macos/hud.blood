@@ -88,6 +88,7 @@ priv enum HudContent {
 @derive(Eq, Show)
 pub struct Hud.WorkspaceSnapshot {
     pub display_id: str
+    pub screen: spaceman.Rect = spaceman.Rect {}
     pub portrait: bool
     pub shown: bool
     pub fresh: bool
@@ -276,6 +277,7 @@ pub fn Hud.Flow.workspace_snapshot(
     }
     .Some(Hud.WorkspaceSnapshot {
         display_id: row.id.clone()
+        screen: row.screen
         portrait: row.portrait
         shown: flow.stage is .Shown
         fresh: flow.fresh
@@ -817,6 +819,7 @@ pub struct Hud.PanelUpdate {
     pub slot: u8
     pub action: Hud.PanelAction
     pub display_id: str
+    pub screen: spaceman.Rect = spaceman.Rect {}
     pub shown: bool
     pub fresh: bool
     pub portrait: bool
@@ -830,6 +833,7 @@ pub fn Hud.PanelUpdate.hide(slot: u8, action: Hud.PanelAction) -> Hud.PanelUpdat
         slot
         action
         display_id: ""
+        screen: spaceman.Rect {}
         shown: false
         fresh: false
         portrait: false
@@ -852,6 +856,7 @@ pub fn Hud.PanelUpdate.from_snapshot(
         slot
         action
         display_id: snapshot.display_id
+        screen: snapshot.screen
         shown: snapshot.shown
         fresh: snapshot.fresh
         portrait: snapshot.portrait

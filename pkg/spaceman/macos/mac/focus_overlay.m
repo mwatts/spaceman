@@ -103,13 +103,21 @@ static CALayer *sm_focus_make_dim_layer(CGFloat scale) {
 /* SMW1 wire model and strict decoder (`SM_WIRE_FOCUS_CUES`)                 */
 /* ------------------------------------------------------------------------- */
 
+@interface SmFocusDimTarget : NSObject
+@property(nonatomic, copy) NSData *displayId;
+@property(nonatomic, assign) SmRect screen;
+@end
+
+@implementation SmFocusDimTarget
+@end
+
 @interface SmFocusCuesPayload : NSObject
 @property(nonatomic, assign) BOOL reduced;
 @property(nonatomic, assign) BOOL hasBorder;
 @property(nonatomic, copy) NSData *borderDisplayId;
 @property(nonatomic, assign) SmRect borderScreen;
 @property(nonatomic, assign) SmRect borderFrame;
-@property(nonatomic, strong) NSArray<NSData *> *dimmedDisplays;
+@property(nonatomic, strong) NSArray<SmFocusDimTarget *> *dimmedDisplays;
 @end
 
 @implementation SmFocusCuesPayload
@@ -165,13 +173,17 @@ static SmFocusCuesPayload *sm_focus_decode(const uint8_t *data, size_t len) {
     if (!ok || (uint32_t)dimmedCount > kSmFocusMaxDimmed) {
         return nil;
     }
-    NSMutableArray<NSData *> *dimmed = [[NSMutableArray alloc] initWithCapacity:dimmedCount];
+    NSMutableArray<SmFocusDimTarget *> *dimmed = [[NSMutableArray alloc] initWithCapacity:dimmedCount];
     for (uint32_t i = 0; i < (uint32_t)dimmedCount; i++) {
         NSData *disp = sm_focus_read_utf8_data(&r, &ok);
+        SmRect dimScreen = sm_read_rect_ok(&r, &ok);
         if (!ok || disp == nil) {
             return nil;
         }
-        [dimmed addObject:disp];
+        SmFocusDimTarget *target = [[SmFocusDimTarget alloc] init];
+        target.displayId = disp;
+        target.screen = dimScreen;
+        [dimmed addObject:target];
     }
 
     if (!ok || sm_reader_remaining(&r) != 0) {
@@ -203,8 +215,8 @@ static BOOL sm_focus_payload_has_desired_cues(SmFocusCuesPayload *payload) {
     if (sm_focus_payload_wants_border(payload)) {
         return YES;
     }
-    for (NSData *idBytes in payload.dimmedDisplays) {
-        if (idBytes.length > 0) {
+    for (SmFocusDimTarget *target in payload.dimmedDisplays) {
+        if (target.displayId.length > 0) {
             return YES;
         }
     }
@@ -310,23 +322,24 @@ static NSScreen *sm_focus_screen_for_uuid(NSData *uuid, CGDirectDisplayID *out_i
     BOOL hiding;
     BOOL hasDisplay;
     CGDirectDisplayID displayId;
+    NSData *virtualId;
+    SmRect customScreen;
     CGFloat scale;
     double alpha;
     double alphaTarget;
     double alphaRate;
 }
+- (BOOL)fitToFrame:(NSRect)frame scale:(CGFloat)nextScale;
 - (BOOL)fitToScreen:(NSScreen *)screen;
 - (void)releasePanel;
 @end
 
 @implementation SmFocusDimSlot
 
-- (BOOL)fitToScreen:(NSScreen *)screen {
-    if (panel == nil || screen == nil) {
+- (BOOL)fitToFrame:(NSRect)frame scale:(CGFloat)nextScale {
+    if (panel == nil) {
         return NO;
     }
-    NSRect frame = screen.frame;
-    CGFloat nextScale = MAX(1.0, screen.backingScaleFactor);
     BOOL frameChanged = !NSEqualRects(panel.frame, frame);
     CALayer *layer = panel.contentView.layer;
     BOOL scaleChanged = fabs(scale - nextScale) >= 0.01
@@ -348,12 +361,24 @@ static NSScreen *sm_focus_screen_for_uuid(NSData *uuid, CGDirectDisplayID *out_i
     return YES;
 }
 
+- (BOOL)fitToScreen:(NSScreen *)screen {
+    if (panel == nil || screen == nil) {
+        return NO;
+    }
+    NSRect frame = (customScreen.width > 0 && customScreen.height > 0)
+        ? NSRectFromCGRect(sm_appkit_from_rect(customScreen, sm_primary_screen_height()))
+        : screen.frame;
+    return [self fitToFrame:frame scale:MAX(1.0, screen.backingScaleFactor)];
+}
+
 - (void)releasePanel {
     sm_overlay_panel_release(&panel);
     visible = NO;
     hiding = NO;
     hasDisplay = NO;
     displayId = 0;
+    virtualId = nil;
+    customScreen = (SmRect){ 0, 0, 0, 0 };
     scale = 0.0;
     alpha = 0.0;
     alphaTarget = 0.0;
@@ -752,13 +777,18 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 - (BOOL)applyDimsFromPayload:(SmFocusCuesPayload *)payload
                 reduceMotion:(BOOL)reduceMotion
                 snapOnAppear:(BOOL)snapOnAppear
+               primaryHeight:(double)primaryHeight
                 driverScreen:(NSScreen * __autoreleasing *)outDriverScreen {
     CGDirectDisplayID wanted[SM_OVERLAY_POOL];
     NSScreen *wantedScreens[SM_OVERLAY_POOL];
+    NSData *wantedVirtualIds[SM_OVERLAY_POOL];
+    SmRect wantedScreensRaw[SM_OVERLAY_POOL];
+    NSRect wantedFrames[SM_OVERLAY_POOL];
     uint32_t wantedCount = 0u;
     NSMutableArray<NSData *> *missing = nil;
 
-    for (NSData *idBytes in payload.dimmedDisplays) {
+    for (SmFocusDimTarget *target in payload.dimmedDisplays) {
+        NSData *idBytes = target.displayId;
         if (wantedCount >= SM_OVERLAY_POOL || idBytes.length == 0) {
             continue;
         }
@@ -773,7 +803,7 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         }
         BOOL dup = NO;
         for (uint32_t k = 0; k < wantedCount; k++) {
-            if (wanted[k] == nativeId) {
+            if ([wantedVirtualIds[k] isEqualToData:idBytes]) {
                 dup = YES;
                 break;
             }
@@ -781,8 +811,14 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         if (dup) {
             continue;
         }
+        NSRect dimFrame = (target.screen.width > 0 && target.screen.height > 0)
+            ? NSRectFromCGRect(sm_appkit_from_rect(target.screen, primaryHeight))
+            : screen.frame;
         wanted[wantedCount] = nativeId;
         wantedScreens[wantedCount] = screen;
+        wantedVirtualIds[wantedCount] = idBytes;
+        wantedScreensRaw[wantedCount] = target.screen;
+        wantedFrames[wantedCount] = dimFrame;
         wantedCount++;
     }
 
@@ -798,7 +834,8 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     for (uint32_t w = 0; w < wantedCount; w++) {
         for (uint32_t s = 0; s < SM_OVERLAY_POOL; s++) {
             SmFocusDimSlot *slot = _dims[s];
-            if (slotToWanted[s] < 0 && slot->hasDisplay && slot->displayId == wanted[w]) {
+            if (slotToWanted[s] < 0 && slot->hasDisplay
+                && slot->virtualId != nil && [slot->virtualId isEqualToData:wantedVirtualIds[w]]) {
                 slotToWanted[s] = (int32_t)w;
                 wantedUsed[w] = YES;
                 break;
@@ -844,7 +881,8 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 
         CGDirectDisplayID nativeId = wanted[w];
         NSScreen *screen = wantedScreens[w];
-        NSRect frame = screen.frame;
+        NSData *virtualId = wantedVirtualIds[w];
+        NSRect frame = wantedFrames[w];
         CGFloat scale = MAX(1.0, screen.backingScaleFactor);
         if (*outDriverScreen == nil) {
             *outDriverScreen = screen;
@@ -852,12 +890,14 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 
         BOOL wasVisible = slot->visible && !slot->hiding;
         BOOL wasHiding = slot->hiding;
-        BOOL retarget = !slot->hasDisplay || slot->displayId != nativeId;
+        BOOL retarget = !slot->hasDisplay || slot->virtualId == nil || ![slot->virtualId isEqualToData:virtualId];
 
         slot->visible = YES;
         slot->hiding = NO;
         slot->hasDisplay = YES;
         slot->displayId = nativeId;
+        slot->virtualId = virtualId;
+        slot->customScreen = wantedScreensRaw[w];
 
         BOOL snapAlpha = reduceMotion || (snapOnAppear && (!wasVisible || retarget || slot->panel == nil));
         BOOL refit = NO;
@@ -882,7 +922,7 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
             slot->scale = scale;
             refit = YES;
         } else {
-            refit = [slot fitToScreen:screen];
+            refit = [slot fitToFrame:frame scale:scale];
         }
 
         if (snapAlpha) {
@@ -932,6 +972,7 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     BOOL dimTick = [self applyDimsFromPayload:payload
                                  reduceMotion:reduceMotion
                                  snapOnAppear:snapOnAppear
+                                primaryHeight:primaryHeight
                                  driverScreen:&driverScreen];
 
     [self syncDisconnectWatch];

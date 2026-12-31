@@ -297,12 +297,38 @@ impl std.Show for SnapshotError {
 }
 
 /// One connected display's stable ID, product name, usable tiling frame, and main-screen flag.
+///
+/// Virtual displays synthesized from a physical monitor split carry `physical_id` and
+/// `physical_name` pointing at their backing macOS display.
 @derive(Eq, Show)
 pub struct DisplayOutput {
     pub id: str
     pub name: str
     pub frame: spaceman.Rect
     pub is_main: bool
+    pub physical_id: Option<str> = .None
+    pub physical_name: Option<str> = .None
+}
+
+/// Whether `display` is a synthesized virtual monitor slice of a physical display.
+pub fn DisplayOutput.is_virtual(display: DisplayOutput) -> bool {
+    display.physical_id.is_some()
+}
+
+/// Backing physical display ID (`physical_id` for virtual slices, else `id`).
+pub fn DisplayOutput.physical_display_id(display: DisplayOutput) -> str {
+    match display.physical_id {
+        .Some(id) => id.clone()
+        .None => display.id.clone()
+    }
+}
+
+/// Backing physical display product name (`physical_name` for virtual slices, else `name`).
+pub fn DisplayOutput.physical_display_name(display: DisplayOutput) -> str {
+    match display.physical_name {
+        .Some(name) => name.clone()
+        .None => display.name.clone()
+    }
 }
 
 /// Summary of connected built-in vs external displays, used for

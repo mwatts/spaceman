@@ -215,12 +215,25 @@ static void sm_uuid_cache_refresh_from_cg(void) {
     sm_uuid_cache_replace(entries, (size_t)count);
 }
 
+static size_t sm_physical_uuid_len(const uint8_t *uuid, size_t uuid_len) {
+    for (size_t i = 0; i < uuid_len; i++) {
+        if (uuid[i] == (uint8_t)'#') {
+            return i;
+        }
+    }
+    return uuid_len;
+}
+
 bool sm_display_id_for_uuid(const uint8_t *uuid, size_t uuid_len, CGDirectDisplayID *out_id) {
     if (uuid == NULL || uuid_len == 0 || out_id == NULL) {
         return false;
     }
+    size_t physical_len = sm_physical_uuid_len(uuid, uuid_len);
+    if (physical_len == 0) {
+        return false;
+    }
     pthread_mutex_lock(&g_uuid_mutex);
-    bool hit = sm_uuid_cache_lookup_locked(uuid, uuid_len, out_id);
+    bool hit = sm_uuid_cache_lookup_locked(uuid, physical_len, out_id);
     pthread_mutex_unlock(&g_uuid_mutex);
     if (hit) {
         return true;
@@ -229,7 +242,7 @@ bool sm_display_id_for_uuid(const uint8_t *uuid, size_t uuid_len, CGDirectDispla
     sm_uuid_cache_refresh_from_cg();
 
     pthread_mutex_lock(&g_uuid_mutex);
-    hit = sm_uuid_cache_lookup_locked(uuid, uuid_len, out_id);
+    hit = sm_uuid_cache_lookup_locked(uuid, physical_len, out_id);
     pthread_mutex_unlock(&g_uuid_mutex);
     return hit;
 }

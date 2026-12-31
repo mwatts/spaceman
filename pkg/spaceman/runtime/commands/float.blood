@@ -193,7 +193,7 @@ priv fn tile_in_place(
     let output = output_for(runtime.workspaces, workspace, outputs)
     let canvas = layout_settings(runtime, output).canvas()
     let anchor = runtime.workspaces.engine(workspace).insertion_focus()
-    let mode = runtime.config.layout()
+    let mode = layout_for_output(runtime, output)
     runtime.workspaces.adopt_tile(window, workspace, mode, canvas, anchor)
     if runtime.workspaces.deck(workspace).is_monocle() {
         runtime.workspaces.remember_focus(workspace, window)

@@ -55,7 +55,7 @@ priv fn drag_resolve_cross_display_drop(
         {
             let direction: spaceman.Direction = match drag_drop_direction(point, tile.frame) {
                 .Some(found) => found
-                .None => if runtime.config.layout() == .Columns
+                .None => if layout_for_output(runtime, target_output) == .Columns
                     || tile.frame.width >= tile.frame.height
                 {
                     .Right
@@ -83,7 +83,7 @@ priv fn drag_preview_cross_display_drop(
         let source_engine = runtime.workspaces.engine(source).to_owned()
         let _ = source_engine.take_slot_with(
             window,
-            runtime.config.layout(),
+            source_settings.layout,
             source_settings.canvas(),
         )
         let _ = source_engine.fit_minimums(source_settings, runtime.minimum_sizes)
@@ -119,7 +119,7 @@ priv fn drag_preview_cross_display_drop(
         }
         return (failed, .None, .Some(move outline))
     }
-    let mode = runtime.config.layout()
+    let mode = target_settings.layout
     let anchor: Option<spaceman.SlotId> = match mode {
         .Dwindle => runtime.workspaces.last_focused_tile(target)
         .Columns => .None

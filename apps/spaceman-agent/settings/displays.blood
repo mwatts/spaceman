@@ -330,6 +330,60 @@ priv fn settings_build_workspaces(
     out
 }
 
+/// Builds the per-physical-display virtual-split and layout view models for Settings > Workspaces.
+priv fn settings_build_physical_displays(
+    raw_outputs: Option<spaceman.runtime.DisplayOutputs>,
+    effective_outputs: Option<spaceman.runtime.DisplayOutputs>,
+    config: spaceman.config.Config,
+) -> Vec<spaceman.macos.SettingsWindow.PhysicalDisplay> {
+    let .Some(raw) = raw_outputs else {
+        return []
+    }
+    let ordered = raw.ordered()
+    let out = Vec.with_capacity<spaceman.macos.SettingsWindow.PhysicalDisplay>(ordered.len())
+    for display in move ordered {
+        let split = raw.split_for(config, display)
+        let phys_selector: spaceman.DisplaySelector = .Preferred(display.id.clone())
+        let layout_override = config.display_layout_for(phys_selector)
+        let effective_layout = match effective_outputs {
+            .Some(eff) => eff.layout_for(config, display.frame)
+            .None => raw.layout_for(config, display.frame)
+        }
+        let slices: Vec<spaceman.macos.SettingsWindow.PhysicalSlice> = []
+        if split is .Some(active_split) {
+            let frames = active_split.partition(display.frame)
+            for j in 0..active_split.count() {
+                let slice_num = (j + 1).to_u8()
+                let virtual_id = spaceman.DisplaySplit.virtual_id(display.id, slice_num)
+                let slice_override = config.display_layout_for(.Preferred(virtual_id))
+                let slice_effective = match (effective_outputs, j < frames.len()) {
+                    (.Some(eff), true) => eff.layout_for(config, frames[j])
+                    _ => slice_override ?? layout_override ?? config.layout()
+                }
+                slices.push(spaceman.macos.SettingsWindow.PhysicalSlice {
+                    weight: active_split.weight(j)
+                    layout_override: slice_override
+                    effective_layout: slice_effective
+                })
+            }
+        }
+        let name = raw.label(display)
+        out.push(spaceman.macos.SettingsWindow.PhysicalDisplay {
+            id: display.id.clone()
+            name
+            width: display.frame.width
+            height: display.frame.height
+            is_main: display.is_main
+            is_builtin: settings_display_looks_builtin(display.name)
+            layout_override
+            effective_layout
+            split
+            slices: move slices
+        })
+    }
+    out
+}
+
 /// Applies a `Host.outputs()` read to cached Settings display state. Records the attempt timestamp
 /// and clears `displays_dirty` even on `.None` (matching oracle `agent/src/panes/workspaces.rs`) so
 /// a persistent failure retries on `SETTINGS_DISPLAYS_REFRESH_MS` instead of rebuilding Settings on

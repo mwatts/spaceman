@@ -1,0 +1,251 @@
+/// Virtual display split specification for partitioning one physical display into 2..=4
+/// independent top-level virtual monitors.
+namespace spaceman
+
+pub const DISPLAY_SPLIT_MIN_COUNT: u64 = 2
+pub const DISPLAY_SPLIT_MAX_COUNT: u64 = 4
+pub const DISPLAY_SPLIT_MIN_WEIGHT: u8 = 1
+pub const DISPLAY_SPLIT_MAX_WEIGHT: u8 = 100
+pub const DISPLAY_SPLIT_MIN_SLICE_WIDTH: i32 = 320
+pub const DISPLAY_SPLIT_MIN_SLICE_HEIGHT: i32 = 240
+pub const DISPLAY_SPLIT_SEPARATOR: str = "#"
+
+/// Why a virtual display split configuration was rejected.
+@derive(Eq)
+pub struct DisplaySplit.Error {
+    pub message: str
+}
+
+pub fn DisplaySplit.Error.to_str(error: DisplaySplit.Error) -> str {
+    error.message.clone()
+}
+
+impl std.Show for DisplaySplit.Error {
+    fn show(error: DisplaySplit.Error, mut out: str) {
+        out.push(error.message)
+    }
+}
+
+/// Validated specification for splitting one physical display along an axis into `2..=4`
+/// weighted virtual monitors.
+///
+/// Compact `@derive(Copy)` value (7 bytes): `weights[0..count]` hold positive weights in
+/// `1..=100`, and `main_slice` is a 1-based slice index in `1..=count`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DisplaySplit {
+    pub axis: Axis = .Horizontal
+    priv count: u8 = 2u8
+    priv weights: [u8; 4] = [1u8, 1u8, 0u8, 0u8]
+    priv main_slice: u8 = 1u8
+}
+
+/// Validates and builds a `DisplaySplit` from `axis`, 2..=4 `weights` (each `1..=100`), and
+/// 1-based `main_slice` (`1..=weights.len()`).
+pub fn DisplaySplit.new(
+    axis: Axis,
+    weights: [u8],
+    main_slice: u8,
+) -> DisplaySplit fails { DisplaySplit.Error } {
+    if weights.len() < DISPLAY_SPLIT_MIN_COUNT || weights.len() > DISPLAY_SPLIT_MAX_COUNT {
+        let count = weights.len()
+        fail DisplaySplit.Error {
+            message: "display splits must contain between 2 and 4 weights, got $count"
+        }
+    }
+    let stored: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    for i in 0..weights.len() {
+        let weight = weights[i]
+        if weight < DISPLAY_SPLIT_MIN_WEIGHT || weight > DISPLAY_SPLIT_MAX_WEIGHT {
+            fail DisplaySplit.Error {
+                message: "display split weight must be between 1 and 100, got $weight"
+            }
+        }
+        stored[i] = weight
+    }
+    let count = weights.len().to_u8()
+    if main_slice < 1u8 || main_slice > count {
+        fail DisplaySplit.Error {
+            message: "display split_main must be between 1 and $count, got $main_slice"
+        }
+    }
+    DisplaySplit {
+        axis
+        count
+        weights: stored
+        main_slice
+    }
+}
+
+/// Two equal side-by-side virtual displays (`[1, 1]`).
+pub fn DisplaySplit.halves() -> DisplaySplit {
+    DisplaySplit {
+        axis: .Horizontal
+        count: 2u8
+        weights: [1u8, 1u8, 0u8, 0u8]
+        main_slice: 1u8
+    }
+}
+
+/// Three equal side-by-side virtual displays (`[1, 1, 1]`).
+pub fn DisplaySplit.thirds() -> DisplaySplit {
+    DisplaySplit {
+        axis: .Horizontal
+        count: 3u8
+        weights: [1u8, 1u8, 1u8, 0u8]
+        main_slice: 1u8
+    }
+}
+
+/// Ultrawide 1:2:1 side-by-side virtual displays with the center slice as main (`[1, 2, 1]`).
+pub fn DisplaySplit.ultrawide() -> DisplaySplit {
+    DisplaySplit {
+        axis: .Horizontal
+        count: 3u8
+        weights: [1u8, 2u8, 1u8, 0u8]
+        main_slice: 2u8
+    }
+}
+
+/// Four equal side-by-side virtual displays (`[1, 1, 1, 1]`).
+pub fn DisplaySplit.quarters() -> DisplaySplit {
+    DisplaySplit {
+        axis: .Horizontal
+        count: 4u8
+        weights: [1u8, 1u8, 1u8, 1u8]
+        main_slice: 1u8
+    }
+}
+
+/// Number of virtual slices (`2..=4`).
+pub fn DisplaySplit.count(split: DisplaySplit) -> u64 {
+    split.count.to_u64()
+}
+
+/// Weight of zero-based slice `index`, or `0` when out of range.
+pub fn DisplaySplit.weight(split: DisplaySplit, index: u64) -> u8 {
+    if index < split.count.to_u64() {
+        split.weights[index]
+    } else {
+        0u8
+    }
+}
+
+/// 1-based slice index that inherits `is_main` when the physical display is main.
+pub fn DisplaySplit.main_slice(split: DisplaySplit) -> u8 {
+    split.main_slice
+}
+
+/// Weights as `Vec<u32>` for `Rect.partition_weights`.
+pub fn DisplaySplit.weights_u32(split: DisplaySplit) -> Vec<u32> {
+    let n = split.count.to_u64()
+    let out = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        out.push(split.weights[i].to_u32())
+    }
+    out
+}
+
+/// Partitions `frame` along `split.axis` using `Rect.partition_weights`.
+pub fn DisplaySplit.partition(split: DisplaySplit, frame: Rect) -> Vec<Rect> {
+    let weights = split.weights_u32()
+    Rect.partition_weights(frame, split.axis, weights.view_of())
+}
+
+/// Returns `true` when every slice of `frame` meets minimum virtual display dimensions.
+pub fn DisplaySplit.fits(split: DisplaySplit, frame: Rect) -> bool {
+    let slices = split.partition(frame)
+    if slices.len() != split.count.to_u64() {
+        return false
+    }
+    for slice in slices {
+        if slice.width < DISPLAY_SPLIT_MIN_SLICE_WIDTH
+            || slice.height < DISPLAY_SPLIT_MIN_SLICE_HEIGHT
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns a copy with `axis` replaced.
+pub fn DisplaySplit.with_axis(split: DisplaySplit, axis: Axis) -> DisplaySplit {
+    DisplaySplit { axis, ..split }
+}
+
+/// Returns a copy with `main_slice` clamped to `1..=count`.
+pub fn DisplaySplit.with_main_slice(split: DisplaySplit, main_slice: u8) -> DisplaySplit {
+    let clamped = std.num.clamp(main_slice, 1u8, split.count)
+    DisplaySplit { main_slice: clamped, ..split }
+}
+
+/// Returns a copy with zero-based slice `index`'s weight updated (clamped to `1..=100`).
+pub fn DisplaySplit.with_weight(split: DisplaySplit, index: u64, weight: u8) -> DisplaySplit {
+    if index >= split.count.to_u64() {
+        return split
+    }
+    let next = split.weights
+    next[index] = std.num.clamp(weight, DISPLAY_SPLIT_MIN_WEIGHT, DISPLAY_SPLIT_MAX_WEIGHT)
+    DisplaySplit { weights: next, ..split }
+}
+
+/// Synthetic display ID for 1-based slice `slice` of `physical_id`: `"<physical_id>#<slice>"`.
+pub fn DisplaySplit.virtual_id(physical_id: str, slice: u8) -> str {
+    "$physical_id$DISPLAY_SPLIT_SEPARATOR$slice"
+}
+
+/// Unique display name for 1-based slice `slice` of `physical_name`: `"<physical_name> (<slice>)"`.
+pub fn DisplaySplit.virtual_name(physical_name: str, slice: u8) -> str {
+    let base = trimmed_unicode(physical_name)
+    if base.is_empty() {
+        "Display ($slice)"
+    } else {
+        "$base ($slice)"
+    }
+}
+
+/// Whether `id` carries a synthetic virtual display suffix (`#...`).
+pub fn DisplaySplit.is_virtual_id(id: str) -> bool {
+    std.text.contains(id, DISPLAY_SPLIT_SEPARATOR)
+}
+
+/// Physical parent display ID for `id`, stripping any `#<slice>` suffix.
+pub fn DisplaySplit.physical_id(id: str) -> str {
+    let split: std.Result<std.text.Pair, std.NotFound> = try {
+        .Ok(std.text.split_once(id, DISPLAY_SPLIT_SEPARATOR)?)
+    } catch {
+        missing => .Err(missing)
+    }
+    match move split {
+        .Ok(pair) => pair.before
+        .Err(_) => id.clone()
+    }
+}
+
+/// Human-readable ratio summary such as `"1:2:1"`.
+pub fn DisplaySplit.format_ratio(split: DisplaySplit) -> str {
+    let out = ""
+    let n = split.count.to_u64()
+    for i in 0..n {
+        if i > 0 {
+            out.push(":")
+        }
+        let w = split.weights[i]
+        out.push("$w")
+    }
+    out
+}
+
+/// TOML array literal for `splits`, such as `"[1, 2, 1]"`.
+pub fn DisplaySplit.format_toml_weights(split: DisplaySplit) -> str {
+    let out = "["
+    let n = split.count.to_u64()
+    for i in 0..n {
+        if i > 0 {
+            out.push(", ")
+        }
+        let w = split.weights[i]
+        out.push("$w")
+    }
+    out.push("]")
+    out
+}

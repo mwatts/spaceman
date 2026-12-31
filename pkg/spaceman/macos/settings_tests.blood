@@ -373,6 +373,9 @@ test "settings_encode_open_with_activity_matches_wire_layout" {
     assert wire_read_bool(bytes, mut cursor)?
     assert wire_read_bool(bytes, mut cursor)?
 
+    // Physical displays
+    assert wire_read_u16(bytes, mut cursor)? == 0u16
+
     // Activity
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
     assert wire_read_u64(bytes, mut cursor)? == 42u64
@@ -449,7 +452,7 @@ test "settings_encode_update_without_activity_omits_tail_and_clears_none_banner"
     assert wire_read_u32(bytes, mut cursor)? == 0u32
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
     assert wire_read_optional_str(bytes, mut cursor)?.is_none()
-    for _ in 0..7 {
+    for _ in 0..8 {
         assert wire_read_u16(bytes, mut cursor)? == 0u16
     }
     wire_expect_end(bytes, cursor)?
@@ -742,6 +745,102 @@ test "settings_encode_optional_preview_fields_and_overlays" {
 
     assert SettingsWindow.PreviewOverlay.Search.to_wire() == SM_SETTINGS_PREVIEW_SEARCH
     assert SettingsWindow.PreviewOverlay.Recording.to_wire() == SM_SETTINGS_PREVIEW_RECORDING
+}
+
+test "settings_encode_physical_displays_and_decode_split_layout_actions" {
+    let split = spaceman.DisplaySplit.ultrawide()
+    let snapshot = SettingsWindow.Snapshot {
+        swipe_threshold: spaceman.Swipe.Threshold.normal()
+        physical_displays: [
+            SettingsWindow.PhysicalDisplay {
+                id: "UW-UUID"
+                name: "Dell U4025QW"
+                width: 5120
+                height: 1415
+                is_main: true
+                is_builtin: false
+                layout_override: .None
+                effective_layout: .Dwindle
+                split: .Some(split)
+                slices: [
+                    SettingsWindow.PhysicalSlice {
+                        weight: 1u8
+                        layout_override: .Some(.Columns)
+                        effective_layout: .Columns
+                    },
+                    SettingsWindow.PhysicalSlice {
+                        weight: 2u8
+                        layout_override: .None
+                        effective_layout: .Dwindle
+                    },
+                    SettingsWindow.PhysicalSlice {
+                        weight: 1u8
+                        layout_override: .Some(.Columns)
+                        effective_layout: .Columns
+                    },
+                ]
+            },
+        ]
+    }
+    let bytes = settings_encode(.Update { snapshot })
+    assert bytes.len() > 64u64
+
+    // Decode SetDisplaySplit (enabled = true).
+    let set_split = settings_test_action_bytes(SM_SETTINGS_CMD_SET_DISPLAY_SPLIT)
+    wire_write_str(mut set_split, "UW-UUID")
+    wire_write_u8(mut set_split, 1u8)
+    wire_write_u8(mut set_split, SM_SETTINGS_SPLIT_HORIZONTAL)
+    wire_write_u8(mut set_split, 2u8)
+    wire_write_u8(mut set_split, 3u8)
+    wire_write_u8(mut set_split, 1u8)
+    wire_write_u8(mut set_split, 2u8)
+    wire_write_u8(mut set_split, 1u8)
+    assert settings_decode_action(set_split)? == .SetDisplaySplit {
+        selector: "UW-UUID"
+        split: .Some(split)
+    }
+
+    // Decode SetDisplaySplit (enabled = false).
+    let clear_split = settings_test_action_bytes(SM_SETTINGS_CMD_SET_DISPLAY_SPLIT)
+    wire_write_str(mut clear_split, "UW-UUID")
+    wire_write_u8(mut clear_split, 0u8)
+    assert settings_decode_action(clear_split)? == .SetDisplaySplit {
+        selector: "UW-UUID"
+        split: .None
+    }
+
+    // Decode SetDisplayLayout (Columns / Default).
+    let set_layout = settings_test_action_bytes(SM_SETTINGS_CMD_SET_DISPLAY_LAYOUT)
+    wire_write_str(mut set_layout, "UW-UUID#1")
+    wire_write_u8(mut set_layout, SM_SETTINGS_DISPLAY_LAYOUT_COLUMNS)
+    assert settings_decode_action(set_layout)? == .SetDisplayLayout {
+        selector: "UW-UUID#1"
+        mode: .Some(.Columns)
+    }
+
+    let clear_layout = settings_test_action_bytes(SM_SETTINGS_CMD_SET_DISPLAY_LAYOUT)
+    wire_write_str(mut clear_layout, "UW-UUID#1")
+    wire_write_u8(mut clear_layout, SM_SETTINGS_DISPLAY_LAYOUT_DEFAULT)
+    assert settings_decode_action(clear_layout)? == .SetDisplayLayout {
+        selector: "UW-UUID#1"
+        mode: .None
+    }
+
+    // Reject invalid split weight and invalid layout tag.
+    let bad_split = settings_test_action_bytes(SM_SETTINGS_CMD_SET_DISPLAY_SPLIT)
+    wire_write_str(mut bad_split, "UW-UUID")
+    wire_write_u8(mut bad_split, 1u8)
+    wire_write_u8(mut bad_split, SM_SETTINGS_SPLIT_HORIZONTAL)
+    wire_write_u8(mut bad_split, 1u8)
+    wire_write_u8(mut bad_split, 2u8)
+    wire_write_u8(mut bad_split, 0u8)
+    wire_write_u8(mut bad_split, 1u8)
+    assert (try settings_decode_action(bad_split)).is_err()
+
+    let bad_layout = settings_test_action_bytes(SM_SETTINGS_CMD_SET_DISPLAY_LAYOUT)
+    wire_write_str(mut bad_layout, "UW-UUID#1")
+    wire_write_u8(mut bad_layout, 3u8)
+    assert (try settings_decode_action(bad_layout)).is_err()
 }
 
 @derive(Eq, Show)
