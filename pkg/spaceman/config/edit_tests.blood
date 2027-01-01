@@ -1135,3 +1135,68 @@ monitor = "UW-UUID#1"
     assert cleared.config.display_name_for(slice1) == .None
     assert cleared.config.workspace_monitor(spaceman.WorkspaceId.three()) == slice1
 }
+
+test "virtual display edits enforce boundaries, clear vertical splits, and preserve workspace routes" {
+    // Clearing a vertical split removes splits, split_axis, and split_main cleanly.
+    let vertical = spaceman.DisplaySplit.halves().with_axis(.Vertical).with_main_slice(2u8)
+    let set_vert = apply_edit("version = 1\n", .SetDisplaySplit {
+        selector: .Preferred("UW-UUID")
+        split: .Some(vertical)
+    })?
+    assert set_vert.source.contains("split_axis = \"vertical\"")
+    assert set_vert.source.contains("split_main = 2")
+    let cleared_vert = apply_edit(set_vert.source, .SetDisplaySplit {
+        selector: .Preferred("UW-UUID")
+        split: .None
+    })?
+    assert !cleared_vert.source.contains("splits")
+    assert !cleared_vert.source.contains("split_axis")
+    assert !cleared_vert.source.contains("split_main")
+
+    // Splitting an already-virtual slice is rejected directly with a clean user-facing error.
+    let nested = try apply_edit(set_vert.source, .SetDisplaySplit {
+        selector: .Preferred("UW-UUID#1")
+        split: .Some(spaceman.DisplaySplit.halves())
+    })
+    assert nested.err() == .Some(Error {
+        kind: .Invalid
+        message: "settings.displays.UW-UUID#1 cannot split a virtual display"
+    })
+
+    // Changing a monitor-routed rule to `.Route { workspace }` clears the stale `monitor` key.
+    let mon_rule = """
+version = 1
+
+[[rules]]
+bundle_id = "com.apple.Safari"
+action = "route"
+monitor = "Chat"
+"""
+    let to_ws = apply_edit(mon_rule, .SetAppWideRule {
+        bundle_id: "com.apple.Safari"
+        action: .Some(.Route { workspace: spaceman.WorkspaceId.two() })
+    })?
+    assert !to_ws.source.contains("monitor")
+    assert to_ws.config.app_monitor_rules().is_empty()
+    assert read_app_wide_rule(to_ws.source, "com.apple.Safari")
+        == .Some(.Route { workspace: spaceman.WorkspaceId.two() })
+
+    // Toggling off a display app on a combined workspace + monitor rule keeps the workspace route.
+    let combined = """
+version = 1
+
+[[rules]]
+bundle_id = "com.apple.Terminal"
+action = "route"
+workspace = 2
+monitor = "Code"
+"""
+    let untoggled = apply_edit(combined, .ToggleDisplayApp {
+        selector: .Preferred("Code")
+        bundle_id: .Some("com.apple.Terminal")
+    })?
+    assert !untoggled.source.contains("monitor")
+    assert untoggled.config.app_monitor_rules().is_empty()
+    assert read_app_wide_rule(untoggled.source, "com.apple.Terminal")
+        == .Some(.Route { workspace: spaceman.WorkspaceId.two() })
+}

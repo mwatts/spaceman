@@ -597,6 +597,18 @@ priv fn WireFuzz.build_settings_action(
         wire_write_u8(mut out, raw)
         let mode = settings_display_layout_from_wire(raw) ?? .None
         .SetDisplayLayout { selector, mode }
+    } else if tag == SM_SETTINGS_CMD_SET_DISPLAY_NAME {
+        let selector = WireFuzz.text(mut tape)
+        let name = WireFuzz.optional_text(mut tape)
+        wire_write_str(mut out, selector)
+        wire_write_optional_str(mut out, name)
+        .SetDisplayName { selector, name }
+    } else if tag == SM_SETTINGS_CMD_TOGGLE_DISPLAY_APP {
+        let selector = WireFuzz.text(mut tape)
+        let bundle_id = WireFuzz.optional_text(mut tape)
+        wire_write_str(mut out, selector)
+        wire_write_optional_str(mut out, bundle_id)
+        .ToggleDisplayApp { selector, bundle_id }
     } else {
         .RunSetup
     }
@@ -1037,8 +1049,8 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     events_test_push_frame(mut ring, SM_EVENT_OVERLAY_ACTION, p_ov)
     samples.push(move p_ov)
 
-    // 8. SettingsAction (random tag inside batch; all 42 tags checked directly below)
-    let batch_tag = (1u64 + tape.pick(42u64)).to_u8()
+    // 8. SettingsAction (random tag inside batch; all 46 tags checked directly below)
+    let batch_tag = (1u64 + tape.pick(46u64)).to_u8()
     let (p_set, exp_set) = WireFuzz.build_settings_action(mut tape, batch_tag)
     events_test_push_frame(mut ring, SM_EVENT_SETTINGS_ACTION, p_set)
     samples.push(move p_set)
@@ -1142,8 +1154,8 @@ priv fn WireFuzz.check_events_roundtrip(mut tape: std.Tape, mut samples: Vec<Vec
     if events_decode_batch(0u32, 0u32, WireFuzz.with_trailing(ring, tail)).malformed != 1u32 { return false }
     samples.push(move ring)
 
-    // Exhaustively round-trip all 42 settings action tags + exact framing.
-    for raw_tag in 1u64..43u64 {
+    // Exhaustively round-trip all 46 settings action tags + exact framing.
+    for raw_tag in 1u64..47u64 {
         let (encoded, expected) = WireFuzz.build_settings_action(mut tape, raw_tag.to_u8())
         let .Ok(decoded) = try settings_decode_action(encoded) else { return false }
         if decoded != expected { return false }
@@ -1295,6 +1307,79 @@ priv fn WireFuzz.random_settings_snapshot(mut tape: std.Tape) -> SettingsWindow.
     if tape.bool() { snap.activity = .None }
     if tape.bool() { snap.rules = [] }
     if tape.bool() { snap.active_workspaces = [] }
+    // Randomize Rule.monitor and physical_displays (virtual splits, custom names, routed apps).
+    for rule in mut snap.rules {
+        if tape.pick(3u64) == 0u64 {
+            rule.monitor = WireFuzz.optional_text(mut tape)
+        }
+    }
+    let phys_count = tape.pick(3u64)
+    let phys: Vec<SettingsWindow.PhysicalDisplay> = []
+    for _ in 0u64..phys_count {
+        let has_split = tape.bool()
+        let split: Option<spaceman.DisplaySplit> = if has_split {
+            let axis: spaceman.Axis = if tape.bool() { .Horizontal } else { .Vertical }
+            let slice_count = 2u64 + tape.pick(3u64)
+            let weights = Vec.with_capacity<u8>(slice_count)
+            for _ in 0u64..slice_count {
+                weights.push((1u64 + tape.pick(100u64)).to_u8())
+            }
+            let main_slice = (1u64 + tape.pick(slice_count)).to_u8()
+            (try spaceman.DisplaySplit.new(axis, weights.view_of(), main_slice)).ok()
+        } else {
+            .None
+        }
+        let slices: Vec<SettingsWindow.PhysicalSlice> = []
+        if split is .Some(sp) {
+            for j in 0u64..sp.count() {
+                let app_count = tape.pick(3u64)
+                let slice_apps: Vec<str> = []
+                for _ in 0u64..app_count {
+                    slice_apps.push(WireFuzz.text(mut tape))
+                }
+                let eff: spaceman.LayoutMode = if tape.bool() { .Columns } else { .Dwindle }
+                let ov: Option<spaceman.LayoutMode> = match tape.pick(3u64) {
+                    0 => .None
+                    1 => .Some(.Dwindle)
+                    _ => .Some(.Columns)
+                }
+                slices.push(SettingsWindow.PhysicalSlice {
+                    weight: sp.weight(j)
+                    layout_override: ov
+                    effective_layout: eff
+                    custom_name: WireFuzz.optional_text(mut tape)
+                    display_name: WireFuzz.text(mut tape)
+                    routed_apps: move slice_apps
+                })
+            }
+        }
+        let phys_app_count = tape.pick(3u64)
+        let phys_apps: Vec<str> = []
+        for _ in 0u64..phys_app_count {
+            phys_apps.push(WireFuzz.text(mut tape))
+        }
+        let p_eff: spaceman.LayoutMode = if tape.bool() { .Columns } else { .Dwindle }
+        let p_ov: Option<spaceman.LayoutMode> = match tape.pick(3u64) {
+            0 => .None
+            1 => .Some(.Dwindle)
+            _ => .Some(.Columns)
+        }
+        phys.push(SettingsWindow.PhysicalDisplay {
+            id: WireFuzz.text(mut tape)
+            name: WireFuzz.text(mut tape)
+            custom_name: WireFuzz.optional_text(mut tape)
+            width: WireFuzz.i32_value(mut tape)
+            height: WireFuzz.i32_value(mut tape)
+            is_main: tape.bool()
+            is_builtin: tape.bool()
+            layout_override: p_ov
+            effective_layout: p_eff
+            routed_apps: move phys_apps
+            split
+            slices: move slices
+        })
+    }
+    snap.physical_displays = move phys
     snap
 }
 

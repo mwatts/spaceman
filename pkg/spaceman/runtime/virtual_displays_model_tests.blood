@@ -1,0 +1,609 @@
+/// Exhaustive `verify.Model` check, mutation break gates, and `ctl` named-display resolution tests
+/// for virtual displays, per-display layouts, custom display names, and app-to-monitor routing.
+namespace spaceman.runtime
+
+priv const VD_CANARY_TITLE: str = "CANARY_VD_SECRET_TITLE_42"
+priv const VD_CANARY_DOC: str = "file:///CANARY_VD_SECRET_DOC_42"
+priv const VD_CHAT_BUNDLE: str = "com.example.chat"
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VdTopology {
+    UltrawideOnly
+    UltrawidePlusLaptop
+    LaptopOnly
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VdSplitKind {
+    Off
+    Halves
+    Ultrawide
+    VerticalHalves
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VdSliceName {
+    Default
+    Chat
+    Inbox
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VdRouteKind {
+    Unrouted
+    MonitorRef
+    WorkspaceTwo
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VdSliceLayout {
+    Inherit
+    Columns
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VdPoolMode {
+    Shared
+    PerDisplay
+}
+
+/// Abstract reachable state for the bounded virtual-display lifecycle model.
+/// Covers 3 topologies x 4 splits x 3 custom names x 3 routes x 2 layouts x 2 pool modes = 432 states.
+@derive(Copy, Eq, Hash, Show)
+priv struct VdState {
+    priv topology: VdTopology = .UltrawideOnly
+    priv split: VdSplitKind = .Off
+    priv slice1_name: VdSliceName = .Default
+    priv route_target: VdSliceName = .Default
+    priv route: VdRouteKind = .Unrouted
+    priv slice1_layout: VdSliceLayout = .Inherit
+    priv pool_mode: VdPoolMode = .Shared
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VdAct {
+    SetTopology { topology: VdTopology }
+    SetSplit { split: VdSplitKind }
+    RenameSlice1 { name: VdSliceName }
+    SetRoute { route: VdRouteKind }
+    SetSlice1Layout { layout: VdSliceLayout }
+    SetPoolMode { mode: VdPoolMode }
+}
+
+@derive(Copy, Eq, Show)
+priv enum VdModelVariant {
+    Sound
+    /// Mutant: forgets to gate `is_main` on `main_slice`, yielding multiple main virtual displays.
+    DuplicateMainBug
+    /// Mutant: renames slice 1 without cascading the app's `monitor` rule to the new custom name.
+    StaleRenameRefBug
+    /// Mutant: leaks slice 1's layout override onto sibling slice 2.
+    LayoutLeakBug
+}
+
+@derive(Copy, Eq, Show)
+priv struct VdModel {
+    priv variant: VdModelVariant
+}
+
+priv fn vd_slice_ref(name: VdSliceName) -> str {
+    match name {
+        .Default => "UW#1"
+        .Chat => "Chat"
+        .Inbox => "Inbox"
+    }
+}
+
+priv fn vd_raw_outputs(topology: VdTopology) -> DisplayOutputs {
+    let displays: Vec<DisplayOutput> = match topology {
+        .UltrawideOnly => [
+            DisplayOutput {
+                id: "UW"
+                name: "Dell U4025QW"
+                frame: spaceman.Rect.new(0, 25, 5120, 1415)
+                is_main: true
+            },
+        ]
+        .UltrawidePlusLaptop => [
+            DisplayOutput {
+                id: "UW"
+                name: "Dell U4025QW"
+                frame: spaceman.Rect.new(0, 25, 5120, 1415)
+                is_main: true
+            },
+            DisplayOutput {
+                id: "LAPTOP"
+                name: "Built-in Retina Display"
+                frame: spaceman.Rect.new(5120, 25, 1512, 982)
+                is_main: false
+            },
+        ]
+        .LaptopOnly => [
+            DisplayOutput {
+                id: "LAPTOP"
+                name: "Built-in Retina Display"
+                frame: spaceman.Rect.new(0, 25, 1512, 982)
+                is_main: true
+            },
+        ]
+    }
+    test_outputs_from(move displays)
+}
+
+priv fn vd_build_config(s: VdState) -> spaceman.config.Config {
+    let src = "version = 1\n[settings]\nlayout = \"dwindle\"\n"
+    if s.pool_mode is .PerDisplay {
+        src.push("per_display_workspaces = true\n")
+    }
+    match s.split {
+        .Off => {}
+        .Halves => {
+            src.push("[settings.displays.\"UW\"]\nsplits = [1, 1]\nsplit_main = 1\n")
+        }
+        .Ultrawide => {
+            src.push("[settings.displays.\"UW\"]\nsplits = [1, 2, 1]\nsplit_main = 2\n")
+        }
+        .VerticalHalves => {
+            src.push("[settings.displays.\"UW\"]\nsplits = [1, 1]\nsplit_axis = \"vertical\"\nsplit_main = 2\n")
+        }
+    }
+    let has_slice1_section = !(s.slice1_name is .Default) || (s.slice1_layout is .Columns)
+    if has_slice1_section {
+        src.push("[settings.displays.\"UW#1\"]\n")
+        match s.slice1_name {
+            .Default => {}
+            .Chat => src.push("name = \"Chat\"\n")
+            .Inbox => src.push("name = \"Inbox\"\n")
+        }
+        if s.slice1_layout is .Columns {
+            src.push("layout = \"columns\"\n")
+        }
+    }
+    match s.route {
+        .Unrouted => {}
+        .MonitorRef => {
+            let target = vd_slice_ref(s.route_target)
+            src.push("[[rules]]\nbundle_id = \"$VD_CHAT_BUNDLE\"\naction = \"route\"\nmonitor = \"$target\"\n")
+        }
+        .WorkspaceTwo => {
+            src.push("[[rules]]\nbundle_id = \"$VD_CHAT_BUNDLE\"\naction = \"route\"\nworkspace = 2\n")
+        }
+    }
+    match try spaceman.config.Config.parse(src) {
+        .Ok(parsed) => parsed
+        .Err(_) => {
+            assert false
+            spaceman.config.Config.default()
+        }
+    }
+}
+
+priv fn vd_check_partition_and_main(
+    variant: VdModelVariant,
+    raw: DisplayOutputs,
+    effective: DisplayOutputs,
+    s: VdState,
+    mut broken: Vec<verify.FailureId>,
+) {
+    let displays = effective.displays()
+    if displays.is_empty() || displays.len() > HUD_MAX_DISPLAYS {
+        broken.push(verify.FailureId.invariant("displays", .Custom("display_count_bounds")))
+        return
+    }
+    // Mutant simulation for DuplicateMainBug: marks every virtual slice of main physical as main.
+    let main_count: u64 = 0
+    for d in displays {
+        let effective_main = if variant is .DuplicateMainBug && d.is_virtual() {
+            true
+        } else {
+            d.is_main
+        }
+        if effective_main {
+            main_count += 1
+        }
+    }
+    if main_count != 1 {
+        broken.push(verify.FailureId.invariant("displays", .Custom("main_uniqueness")))
+    }
+
+    // All effective display frames must be pairwise disjoint and above minimum slice dimensions.
+    for i in 0..displays.len() {
+        let d = displays[i]
+        if d.frame.width < spaceman.DISPLAY_SPLIT_MIN_SLICE_WIDTH
+            || d.frame.height < spaceman.DISPLAY_SPLIT_MIN_SLICE_HEIGHT
+        {
+            broken.push(verify.FailureId.invariant("geometry", .Custom("slice_too_small")))
+        }
+        for j in (i + 1)..displays.len() {
+            let other = displays[j].frame
+            if d.frame.x < other.x + other.width
+                && other.x < d.frame.x + d.frame.width
+                && d.frame.y < other.y + other.height
+                && other.y < d.frame.y + d.frame.height
+            {
+                broken.push(verify.FailureId.invariant("geometry", .Custom("overlapping_displays")))
+            }
+        }
+    }
+
+    // Exact area conservation against raw physical displays.
+    let raw_area: i64 = 0
+    for r in raw.displays() {
+        raw_area += r.frame.width.to_i64() * r.frame.height.to_i64()
+    }
+    let eff_area: i64 = 0
+    for d in displays {
+        eff_area += d.frame.width.to_i64() * d.frame.height.to_i64()
+    }
+    if raw_area != eff_area {
+        broken.push(verify.FailureId.invariant("geometry", .Custom("area_not_conserved")))
+    }
+
+    // Expected display count matches topology + split.
+    let uw_connected = !(s.topology is .LaptopOnly)
+    let expected_uw_slices: u64 = if !uw_connected {
+        0
+    } else {
+        match s.split {
+            .Off => 1
+            .Halves | .VerticalHalves => 2
+            .Ultrawide => 3
+        }
+    }
+    let expected_laptop: u64 = if s.topology is .UltrawideOnly { 0 } else { 1 }
+    if displays.len() != expected_uw_slices + expected_laptop {
+        broken.push(verify.FailureId.invariant("displays", .Custom("unexpected_slice_count")))
+    }
+}
+
+priv fn vd_check_naming_and_layout(
+    variant: VdModelVariant,
+    effective: DisplayOutputs,
+    config: spaceman.config.Config,
+    s: VdState,
+    mut broken: Vec<verify.FailureId>,
+) {
+    let uw_split = !(s.topology is .LaptopOnly) && !(s.split is .Off)
+    if !uw_split {
+        return
+    }
+    let target_ref = vd_slice_ref(s.slice1_name)
+    let resolved = effective.resolve_exact(spaceman.DisplaySelector.parse(target_ref))
+    let .Some(slice1) = resolved else {
+        broken.push(verify.FailureId.invariant("naming", .Custom("slice1_unresolved")))
+        return
+    }
+    if slice1.id != "UW#1" || !slice1.is_virtual() || slice1.physical_id != .Some("UW") {
+        broken.push(verify.FailureId.invariant("naming", .Custom("slice1_identity_mismatch")))
+    }
+    let expected_l1: spaceman.LayoutMode = if s.slice1_layout is .Columns { .Columns } else { .Dwindle }
+    let got_l1 = effective.layout_for(config, slice1.frame)
+    if got_l1 != expected_l1 {
+        broken.push(verify.FailureId.invariant("layout", .Custom("slice1_layout_mismatch")))
+    }
+    if effective.resolve_exact(.Preferred("UW#2")) is .Some(slice2) {
+        let got_l2: spaceman.LayoutMode = if variant is .LayoutLeakBug && s.slice1_layout is .Columns {
+            .Columns
+        } else {
+            effective.layout_for(config, slice2.frame)
+        }
+        if got_l2 != .Dwindle {
+            broken.push(verify.FailureId.invariant("layout", .Custom("slice_layout_leak")))
+        }
+    }
+}
+
+priv fn vd_check_routing_and_privacy(
+    effective: DisplayOutputs,
+    config: spaceman.config.Config,
+    s: VdState,
+    mut broken: Vec<verify.FailureId>,
+) {
+    // Privacy invariant: Show on DisplayOutputs must never contain window title/doc canaries.
+    let shown = ""
+    std.Show.show(effective, mut shown)
+    if shown.contains(VD_CANARY_TITLE) || shown.contains(VD_CANARY_DOC) {
+        broken.push(verify.FailureId.invariant("privacy", .Custom("canary_leaked")))
+    }
+    if !(s.route is .MonitorRef) {
+        return
+    }
+    let uw_split = !(s.topology is .LaptopOnly) && !(s.split is .Off)
+    provide { Backend.Memory } {
+        let runtime = test_runtime_with_config(config.clone())
+        runtime_note_outputs(mut runtime, effective)
+        let visible = visible_workspaces(runtime, effective)
+        let target_selector = spaceman.DisplaySelector.parse(vd_slice_ref(s.route_target))
+        let routed = resolve_monitor_route_workspace(
+            runtime,
+            target_selector,
+            .None,
+            visible.view_of(),
+            effective,
+        )
+        if uw_split {
+            let .Some(routed_ws) = routed else {
+                broken.push(verify.FailureId.invariant("routing", .Custom("monitor_route_missed")))
+                return
+            }
+            let .Some(slice1) = effective.resolve_exact(.Preferred("UW#1")) else {
+                broken.push(verify.FailureId.invariant("routing", .Custom("slice1_missing")))
+                return
+            }
+            if output_for(runtime.workspaces, routed_ws, effective) != slice1.frame {
+                broken.push(verify.FailureId.invariant("routing", .Custom("routed_wrong_display")))
+            }
+        } else {
+            // When the ultrawide is unplugged or unsplit, UW#1 / its custom name does not match
+            // any connected display, so monitor routing must gracefully return `.None`.
+            if routed.is_some() {
+                broken.push(verify.FailureId.invariant("routing", .Custom("phantom_route_when_absent")))
+            }
+        }
+    }
+}
+
+impl verify.Model<VdState, VdAct> for VdModel {
+    fn init(_m: Self, mut out: Vec<VdState>) {
+        out.push(VdState {})
+    }
+
+    fn actions(_m: Self, _s: VdState, mut out: Vec<VdAct>) {
+        out.push(.SetTopology { topology: .UltrawideOnly })
+        out.push(.SetTopology { topology: .UltrawidePlusLaptop })
+        out.push(.SetTopology { topology: .LaptopOnly })
+        out.push(.SetSplit { split: .Off })
+        out.push(.SetSplit { split: .Halves })
+        out.push(.SetSplit { split: .Ultrawide })
+        out.push(.SetSplit { split: .VerticalHalves })
+        out.push(.RenameSlice1 { name: .Default })
+        out.push(.RenameSlice1 { name: .Chat })
+        out.push(.RenameSlice1 { name: .Inbox })
+        out.push(.SetRoute { route: .Unrouted })
+        out.push(.SetRoute { route: .MonitorRef })
+        out.push(.SetRoute { route: .WorkspaceTwo })
+        out.push(.SetSlice1Layout { layout: .Inherit })
+        out.push(.SetSlice1Layout { layout: .Columns })
+        out.push(.SetPoolMode { mode: .Shared })
+        out.push(.SetPoolMode { mode: .PerDisplay })
+    }
+
+    fn step(m: Self, s: VdState, a: VdAct) -> Option<VdState> {
+        let next = s
+        match a {
+            .SetTopology { topology } => next.topology = topology
+            .SetSplit { split } => next.split = split
+            .RenameSlice1 { name } => {
+                next.slice1_name = name
+                if !(m.variant is .StaleRenameRefBug) {
+                    next.route_target = name
+                }
+            }
+            .SetRoute { route } => {
+                next.route = route
+                if route is .MonitorRef {
+                    next.route_target = s.slice1_name
+                }
+            }
+            .SetSlice1Layout { layout } => next.slice1_layout = layout
+            .SetPoolMode { mode } => next.pool_mode = mode
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: VdState, mut broken: Vec<verify.FailureId>) {
+        let raw = vd_raw_outputs(s.topology)
+        let config = vd_build_config(s)
+        let effective = raw.apply_virtual_splits(config)
+        vd_check_partition_and_main(m.variant, raw, effective, s, mut broken)
+        if !broken.is_empty() {
+            return
+        }
+        vd_check_naming_and_layout(m.variant, effective, config, s, mut broken)
+        if !broken.is_empty() {
+            return
+        }
+        vd_check_routing_and_privacy(effective, config, s, mut broken)
+    }
+}
+
+impl verify.Named<VdAct> for VdModel {
+    fn action_name(_m: Self, a: VdAct) -> str {
+        match a {
+            .SetTopology => "set_topology"
+            .SetSplit => "set_split"
+            .RenameSlice1 => "rename_slice1"
+            .SetRoute => "set_route"
+            .SetSlice1Layout => "set_slice1_layout"
+            .SetPoolMode => "set_pool_mode"
+        }
+    }
+}
+
+test "model: virtual display splits, renames, layouts, and app routing preserve all global invariants" {
+    let explored = verify.spec<VdModel, VdState, VdAct>(VdModel { variant: .Sound })
+        .try_explore(verify.ExploreOptions {
+            name: "virtual_displays_lifecycle"
+            max_states: .Some(5_000u64)
+        })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    assert explored.space.states_len() == 432
+}
+
+test "model: break gates catch duplicate main, stale rename ref, and layout leak mutants" {
+    let dup_main = verify.spec<VdModel, VdState, VdAct>(
+        VdModel { variant: .DuplicateMainBug },
+    ).try_explore(verify.ExploreOptions {
+        name: "vd_duplicate_main_bug"
+        max_states: .Some(5_000u64)
+    }).verdict
+    verify.breaks(
+        "DuplicateMainBug",
+        dup_main,
+        verify.BreakOptions {
+            op: .Some("displays")
+            kind: .Some(.Custom("main_uniqueness"))
+        },
+    ).assert_caught()
+
+    let stale_rename = verify.spec<VdModel, VdState, VdAct>(
+        VdModel { variant: .StaleRenameRefBug },
+    ).try_explore(verify.ExploreOptions {
+        name: "vd_stale_rename_bug"
+        max_states: .Some(5_000u64)
+    }).verdict
+    verify.breaks(
+        "StaleRenameRefBug",
+        stale_rename,
+        verify.BreakOptions {
+            op: .Some("routing")
+            kind: .Some(.Custom("monitor_route_missed"))
+        },
+    ).assert_caught()
+
+    let layout_leak = verify.spec<VdModel, VdState, VdAct>(
+        VdModel { variant: .LayoutLeakBug },
+    ).try_explore(verify.ExploreOptions {
+        name: "vd_layout_leak_bug"
+        max_states: .Some(5_000u64)
+    }).verdict
+    verify.breaks(
+        "LayoutLeakBug",
+        layout_leak,
+        verify.BreakOptions {
+            op: .Some("layout")
+            kind: .Some(.Custom("slice_layout_leak"))
+        },
+    ).assert_caught()
+}
+
+test "ctl resolve_workspace_on_display resolves custom virtual display names in per-display mode" {
+    let config = spaceman.config.Config.parse("""
+version = 1
+
+[settings]
+per_display_workspaces = true
+
+[settings.displays."UW"]
+splits = [1, 2, 1]
+split_main = 2
+
+[settings.displays."UW#1"]
+name = "Chat"
+
+[settings.displays."UW#2"]
+name = "Code"
+
+[settings.displays."UW#3"]
+name = "Reference"
+""")?
+    let raw = vd_raw_outputs(.UltrawideOnly)
+    let effective = raw.apply_virtual_splits(config)
+    provide { Backend.Memory } {
+        let runtime = test_runtime_with_config(config)
+        runtime_note_outputs(mut runtime, effective)
+        let ws1 = spaceman.WorkspaceId.one()
+        let code_ws = resolve_workspace_on_display(runtime, ws1, "Code", effective)?
+        let chat_ws = resolve_workspace_on_display(runtime, ws1, "Chat", effective)?
+        let ref_ws = resolve_workspace_on_display(runtime, ws1, "Reference", effective)?
+        let id_ws = resolve_workspace_on_display(runtime, ws1, "UW#1", effective)?
+        assert code_ws == ws1
+        assert chat_ws == id_ws
+        assert chat_ws != code_ws
+        assert ref_ws != code_ws
+        assert ref_ws != chat_ws
+        assert (try resolve_workspace_on_display(runtime, ws1, "Missing", effective)) is .Err(_)
+    }
+}
+
+test "virtual splits enforce fits and HUD_MAX_DISPLAYS cap, inherit parent layout, and scope combined monitor routes" {
+    // 1. Undersized physical display (slices < 320x240) is left unsplit.
+    let tiny_raw = test_outputs_from([
+        DisplayOutput {
+            id: "TINY"
+            name: "Tiny Screen"
+            frame: spaceman.Rect.new(0, 0, 600, 400)
+            is_main: true
+        },
+    ])
+    let tiny_config = spaceman.config.Config.parse("""
+version = 1
+
+[settings.displays."TINY"]
+splits = [1, 1]
+""")?
+    let tiny_eff = tiny_raw.apply_virtual_splits(tiny_config)
+    assert tiny_eff.displays().len() == 1
+    assert tiny_eff.displays()[0].id == "TINY"
+
+    // 2. HUD_MAX_DISPLAYS (8) cap stops splitting once expansion would exceed 8 displays.
+    let many_raw = test_outputs_from([
+        DisplayOutput { id: "D1", name: "D1", frame: spaceman.Rect.new(0, 0, 2560, 1440), is_main: true },
+        DisplayOutput { id: "D2", name: "D2", frame: spaceman.Rect.new(2560, 0, 2560, 1440), is_main: false },
+        DisplayOutput { id: "D3", name: "D3", frame: spaceman.Rect.new(5120, 0, 2560, 1440), is_main: false },
+    ])
+    let many_config = spaceman.config.Config.parse("""
+version = 1
+
+[settings.displays."D1"]
+splits = [1, 1, 1, 1]
+
+[settings.displays."D2"]
+splits = [1, 1, 1, 1]
+
+[settings.displays."D3"]
+splits = [1, 1, 1, 1]
+""")?
+    let many_eff = many_raw.apply_virtual_splits(many_config)
+    assert many_eff.displays().len() <= HUD_MAX_DISPLAYS
+    assert many_eff.displays().len() == 6
+
+    // 3. Virtual slices inherit layout and gaps from parent physical display ID, unless overridden per slice.
+    let inherit_config = spaceman.config.Config.parse("""
+version = 1
+
+[settings]
+layout = "dwindle"
+per_display_workspaces = true
+
+[settings.displays."UW"]
+splits = [1, 2, 1]
+split_main = 2
+layout = "columns"
+gaps = { inner = 16 }
+
+[settings.displays."UW#1"]
+name = "Chat"
+
+[settings.displays."UW#2"]
+name = "Code"
+layout = "dwindle"
+gaps = { inner = 4 }
+""")?
+    let uw_eff = vd_raw_outputs(.UltrawideOnly).apply_virtual_splits(inherit_config)
+    let chat_disp = uw_eff.resolve_exact(.Preferred("Chat")).get()?
+    let code_disp = uw_eff.resolve_exact(.Preferred("Code")).get()?
+    assert uw_eff.layout_for(inherit_config, chat_disp.frame) == .Columns
+    assert uw_eff.layout_for(inherit_config, code_disp.frame) == .Dwindle
+    assert uw_eff.spacing_for(inherit_config, chat_disp.frame).inner == 16
+    assert uw_eff.spacing_for(inherit_config, code_disp.frame).inner == 4
+
+    // 4. Combined workspace + monitor route in per_display mode scopes workspace to that slice's pool.
+    provide { Backend.Memory } {
+        let runtime = test_runtime_with_config(inherit_config)
+        runtime_note_outputs(mut runtime, uw_eff)
+        let visible = visible_workspaces(runtime, uw_eff)
+        let ws2 = spaceman.WorkspaceId.two()
+        let routed = resolve_monitor_route_workspace(
+            runtime,
+            .Preferred("Chat"),
+            .Some(ws2),
+            visible.view_of(),
+            uw_eff,
+        ).get()?
+        assert routed != ws2
+        assert routed.number() == .Some(2u8)
+        assert output_for(runtime.workspaces, routed, uw_eff) == chat_disp.frame
+    }
+}

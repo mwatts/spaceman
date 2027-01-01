@@ -35,6 +35,17 @@ test "display_split partitions ultrawide exact" {
 
     let tiny = Rect.new(0, 0, 900, 800)
     assert !split.fits(tiny)
+
+    // Exact minimum slice dimension boundaries (320x240 pt inclusive).
+    let halves = DisplaySplit.halves()
+    assert halves.fits(Rect.new(0, 0, 640, 240))
+    assert !halves.fits(Rect.new(0, 0, 639, 240))
+    assert !halves.fits(Rect.new(0, 0, 640, 239))
+
+    let vertical = DisplaySplit.halves().with_axis(.Vertical)
+    assert vertical.fits(Rect.new(0, 0, 320, 480))
+    assert !vertical.fits(Rect.new(0, 0, 320, 479))
+    assert !vertical.fits(Rect.new(0, 0, 319, 480))
 }
 
 test "display_split virtual id roundtrip" {
@@ -47,4 +58,190 @@ test "display_split virtual id roundtrip" {
     assert DisplaySplit.physical_id(physical) == physical
     assert DisplaySplit.virtual_name("Dell U4025QW", 2u8) == "Dell U4025QW (2)"
     assert DisplaySplit.virtual_name("  ", 1u8) == "Display (1)"
+}
+
+priv fn prop_display_split_partition(mut tape: std.Tape) -> bool {
+    let axis: Axis = if tape.bool() { .Horizontal } else { .Vertical }
+    let count = tape.uint_span(DISPLAY_SPLIT_MIN_COUNT, DISPLAY_SPLIT_MAX_COUNT)
+    let weights = Vec.with_capacity<u8>(count)
+    for _ in 0..count {
+        let w = match tape.pick(6) {
+            0 => 1u8
+            1 => 2u8
+            2 => 3u8
+            3 => 50u8
+            4 => 100u8
+            _ => tape.uint_span(1, 100).to_u8()
+        }
+        weights.push(w)
+    }
+    let main_slice = tape.uint_span(1, count).to_u8()
+    let .Ok(split) = try DisplaySplit.new(axis, weights.view_of(), main_slice) else {
+        return false
+    }
+    if split.count() != count || split.main_slice() != main_slice || split.axis != axis {
+        return false
+    }
+    for i in 0..count {
+        if split.weight(i) != weights[i] {
+            return false
+        }
+    }
+    if split.weight(count) != 0u8 || split.weight(99) != 0u8 {
+        return false
+    }
+
+    // Mutators preserve bounds and clamp out-of-range inputs cleanly.
+    let flipped = split.with_axis(if axis is .Horizontal { .Vertical } else { .Horizontal })
+    if flipped.axis == split.axis || flipped.count() != split.count() {
+        return false
+    }
+    if split.with_main_slice(0u8).main_slice() != 1u8 {
+        return false
+    }
+    if split.with_main_slice(9u8).main_slice() != count.to_u8() {
+        return false
+    }
+    if split.with_weight(0, 0u8).weight(0) != DISPLAY_SPLIT_MIN_WEIGHT {
+        return false
+    }
+    if split.with_weight(0, 250u8).weight(0) != DISPLAY_SPLIT_MAX_WEIGHT {
+        return false
+    }
+    if split.with_weight(count, 50u8) != split {
+        return false
+    }
+
+    let x = tape.int_span(-4096, 4096).to_i32()
+    let y = tape.int_span(-2048, 2048).to_i32()
+    let width = match tape.pick(5) {
+        0 => 5120i32
+        1 => 3440i32
+        2 => 2561i32
+        3 => tape.int_span(100, 1200).to_i32()
+        _ => tape.int_span(320, 7680).to_i32()
+    }
+    let height = match tape.pick(5) {
+        0 => 1415i32
+        1 => 1440i32
+        2 => 1079i32
+        3 => tape.int_span(100, 700).to_i32()
+        _ => tape.int_span(240, 4320).to_i32()
+    }
+    let frame = Rect.new(x, y, width, height)
+    let slices = split.partition(frame)
+    if slices.len() != count {
+        return false
+    }
+
+    // Partition conservation: exact sum, contiguous seams, exact secondary axis, pairwise disjoint.
+    let expected_fits = true
+    let total_primary: i32 = 0
+    for i in 0..count {
+        let s = slices[i]
+        if s.width < DISPLAY_SPLIT_MIN_SLICE_WIDTH || s.height < DISPLAY_SPLIT_MIN_SLICE_HEIGHT {
+            expected_fits = false
+        }
+        if axis is .Horizontal {
+            if s.y != frame.y || s.height != frame.height || s.width < 0 {
+                return false
+            }
+            if i == 0 && s.x != frame.x {
+                return false
+            }
+            if i > 0 && s.x != slices[i - 1].x + slices[i - 1].width {
+                return false
+            }
+            total_primary = total_primary + s.width
+        } else {
+            if s.x != frame.x || s.width != frame.width || s.height < 0 {
+                return false
+            }
+            if i == 0 && s.y != frame.y {
+                return false
+            }
+            if i > 0 && s.y != slices[i - 1].y + slices[i - 1].height {
+                return false
+            }
+            total_primary = total_primary + s.height
+        }
+        for j in (i + 1)..count {
+            let other = slices[j]
+            if s.x < other.x + other.width
+                && other.x < s.x + s.width
+                && s.y < other.y + other.height
+                && other.y < s.y + s.height
+            {
+                return false
+            }
+        }
+    }
+    let expected_primary = if axis is .Horizontal { frame.width } else { frame.height }
+    if total_primary != expected_primary {
+        return false
+    }
+    if split.fits(frame) != expected_fits {
+        return false
+    }
+
+    // Weight monotonicity: strictly heavier weight never receives a smaller slice.
+    for i in 0..count {
+        for j in 0..count {
+            let ext_i = if axis is .Horizontal { slices[i].width } else { slices[i].height }
+            let ext_j = if axis is .Horizontal { slices[j].width } else { slices[j].height }
+            if weights[i] > weights[j] && ext_i < ext_j {
+                return false
+            }
+            if weights[i] == weights[j] {
+                let diff = if ext_i >= ext_j { ext_i - ext_j } else { ext_j - ext_i }
+                if diff > 1 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn prop_display_split_virtual_id(mut tape: std.Tape) -> bool {
+    let ids: [str; 6] = [
+        "37D8832A-2D66-02CA-B9F7-8F30A301B230",
+        "UW-MAIN",
+        "Dell U4025QW",
+        "display_01",
+        "caf\u{00e9}-screen",
+        "a",
+    ]
+    let physical = ids[tape.pick(ids.len())]
+    let slice = tape.uint_span(1, 4).to_u8()
+    let virt = DisplaySplit.virtual_id(physical, slice)
+    if !DisplaySplit.is_virtual_id(virt) || DisplaySplit.is_virtual_id(physical) {
+        return false
+    }
+    if DisplaySplit.physical_id(virt) != physical {
+        return false
+    }
+    if DisplaySplit.physical_id(physical) != physical {
+        return false
+    }
+    let vname = DisplaySplit.virtual_name(physical, slice)
+    vname.contains("($slice)")
+}
+
+test "property: DisplaySplit partition conserves area, seams, disjointness, and monotonicity" {
+    verify.property(verify.TrialOptions {
+        name: "DisplaySplit.partition_conservation"
+        seed: 0x50AC_D501u64
+        trials: 200u64
+        shrink_replays: 64u64
+    }) { tape => prop_display_split_partition(mut tape) }
+}
+
+test "property: DisplaySplit virtual IDs round-trip to their physical parent" {
+    verify.property(verify.TrialOptions {
+        name: "DisplaySplit.virtual_id_roundtrip"
+        seed: 0x50AC_D502u64
+        trials: 120u64
+        shrink_replays: 64u64
+    }) { tape => prop_display_split_virtual_id(mut tape) }
 }

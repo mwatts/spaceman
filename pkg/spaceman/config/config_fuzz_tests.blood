@@ -181,9 +181,43 @@ priv fn ConfigFuzz.pick_modifier(mut tape: std.Tape) -> spaceman.Modifiers {
     }
 }
 
+priv fn ConfigFuzz.pick_display_split(mut tape: std.Tape) -> Option<spaceman.DisplaySplit> {
+    match tape.pick(6) {
+        0 => .None
+        1 => .Some(spaceman.DisplaySplit.halves())
+        2 => .Some(spaceman.DisplaySplit.thirds())
+        3 => .Some(spaceman.DisplaySplit.ultrawide())
+        4 => .Some(spaceman.DisplaySplit.quarters())
+        _ => {
+            let axis: spaceman.Axis = if tape.bool() { .Horizontal } else { .Vertical }
+            let count = tape.uint_span(2, 4)
+            let weights = Vec.with_capacity<u8>(count)
+            for _ in 0..count {
+                weights.push(tape.uint_span(1, 4).to_u8())
+            }
+            let main_slice = tape.uint_span(1, count).to_u8()
+            match try spaceman.DisplaySplit.new(axis, weights.view_of(), main_slice) {
+                .Ok(split) => .Some(split)
+                .Err(_) => .Some(spaceman.DisplaySplit.halves())
+            }
+        }
+    }
+}
+
+priv fn ConfigFuzz.pick_display_name(mut tape: std.Tape) -> Option<str> {
+    match tape.pick(6) {
+        0 => .None
+        1 => .Some("Code")
+        2 => .Some("Chat")
+        3 => .Some("Reference")
+        4 => .Some("Left Desk")
+        _ => .Some("   ")
+    }
+}
+
 priv fn ConfigFuzz.pick_edit(mut tape: std.Tape, source: str, rule_count: u64) -> Edit {
     let revision = source_revision(source)
-    match tape.pick(24) {
+    match tape.pick(28) {
         0 => .SetHud { state: ConfigFuzz.pick_toggle(mut tape) }
         1 => .SetHudMode { mode: CONFIG_FUZZ_HUD_MODES[tape.pick(3)] }
         2 => .SetHudPosition { position: if tape.bool() { .Bottom } else { .Top } }
@@ -271,13 +305,34 @@ priv fn ConfigFuzz.pick_edit(mut tape: std.Tape, source: str, rule_count: u64) -
                 _ => .Right
             }
         }
-        _ => .ResetShortcuts
+        23 => .ResetShortcuts
+        24 => .SetDisplayLayout {
+            selector: ConfigFuzz.pick_selector(mut tape)
+            mode: match tape.pick(3) {
+                0 => .None
+                1 => .Some(.Dwindle)
+                _ => .Some(.Columns)
+            }
+        }
+        25 => .SetDisplaySplit {
+            selector: ConfigFuzz.pick_selector(mut tape)
+            split: ConfigFuzz.pick_display_split(mut tape)
+        }
+        26 => .SetDisplayName {
+            selector: ConfigFuzz.pick_selector(mut tape)
+            name: ConfigFuzz.pick_display_name(mut tape)
+        }
+        _ => .ToggleDisplayApp {
+            selector: ConfigFuzz.pick_selector(mut tape)
+            bundle_id: if tape.pick(4) == 0 { .None } else { .Some(ConfigFuzz.pick_bundle(mut tape)) }
+        }
     }
 }
 
 priv fn ConfigFuzz.is_idempotent(edit: Edit) -> bool {
     match edit {
         .ToggleWorkspaceLaunch { bundle_id, .. } => bundle_id.is_none()
+        .ToggleDisplayApp { bundle_id, .. } => bundle_id.is_none()
         .UpdateRule | .RemoveRule => false
         _ => true
     }
@@ -428,9 +483,74 @@ priv fn ConfigFuzz.check_postcondition(
                 }
                 .None => .None
             }
-            after.display_name_for(expected) == expected_name
+            if after.display_name_for(expected) != expected_name {
+                return false
+            }
+            if before.display_name_for(expected) is .Some(old_name) {
+                let target_ref = expected_name ?? expected.to_str()
+                if !matches_monitor_ref(old_name, target_ref) {
+                    let .Ok(after_rules) = (try inspect_rules(after_source)) else { return false }
+                    for rule in after_rules {
+                        if rule.monitor is .Some(mon) && matches_monitor_ref(mon, old_name) {
+                            return false
+                        }
+                    }
+                    for entry in after.workspace_monitors() {
+                        if matches_monitor_ref(entry.1.to_str(), old_name) {
+                            return false
+                        }
+                    }
+                }
+            }
+            true
         }
-        .ToggleDisplayApp { .. } => true
+        .ToggleDisplayApp { selector, bundle_id } => {
+            let .Ok(after_rules) = (try inspect_rules(after_source)) else { return false }
+            let raw = selector.to_str()
+            let aliases: Vec<str> = [raw.clone()]
+            if before.display_name_for(selector) is .Some(custom_name) {
+                aliases.push(custom_name)
+            } else {
+                for entry in before.display_names().entries_cloned() {
+                    if matches_monitor_ref(entry.1, raw) {
+                        aliases.push(entry.0.to_str())
+                    }
+                }
+            }
+            match bundle_id {
+                .None => {
+                    for rule in after_rules {
+                        if rule.exact_title.is_none() && rule.title_contains.is_none() {
+                            if rule.monitor is .Some(mon)
+                                && (aliases.any { alias => matches_monitor_ref(mon, alias) })
+                            {
+                                return false
+                            }
+                        }
+                    }
+                    true
+                }
+                .Some(target_bundle) => {
+                    let had = before_rules.any { rule =>
+                        rule.exact_title.is_none()
+                            && rule.title_contains.is_none()
+                            && (rule.bundle_id is .Some(existing)
+                                && spaceman.same_bundle_id(existing, target_bundle))
+                            && (rule.monitor is .Some(mon)
+                                && (aliases.any { alias => matches_monitor_ref(mon, alias) }))
+                    }
+                    let has = after_rules.any { rule =>
+                        rule.exact_title.is_none()
+                            && rule.title_contains.is_none()
+                            && (rule.bundle_id is .Some(existing)
+                                && spaceman.same_bundle_id(existing, target_bundle))
+                            && (rule.monitor is .Some(mon)
+                                && (aliases.any { alias => matches_monitor_ref(mon, alias) }))
+                    }
+                    has != had
+                }
+            }
+        }
         .SetUpdateChannel { channel } => match channel {
             .Some(value) => after.update_channel() == value && after.update_channel_explicit()
             .None => after.update_channel() == .Stable && !after.update_channel_explicit()
@@ -804,4 +924,133 @@ test "property: config rules and shortcuts round-trip special characters" {
         trials: 120u64
         shrink_replays: 64u64
     }) { tape => ConfigFuzz.rule_and_shortcut_trial(mut tape) }
+}
+
+priv fn ConfigFuzz.virtual_display_lifecycle_trial(mut tape: std.Tape) -> bool {
+    let source = "# keep-this-comment\nversion = 1\n"
+    let selectors: [str; 3] = ["UW-UUID#1", "UW-UUID#2", "UW-UUID#3"]
+    let names: [str; 5] = ["Chat", "Code", "Reference", "Desk \"Main\"", "Notes"]
+    let bundles: [str; 4] = [
+        "com.example.chat",
+        "com.example.code",
+        "com.example.docs",
+        "com.example.mail",
+    ]
+
+    let .Ok(initial) = try apply_edit(source, .SetDisplaySplit {
+        selector: .Preferred("UW-UUID")
+        split: .Some(spaceman.DisplaySplit.ultrawide())
+    }) else {
+        return ConfigFuzz.reject(mut tape, "initial split failed")
+    }
+    source = initial.source
+
+    let steps = tape.uint_span(8, 20)
+    for step in 0..steps {
+        let sel_str = selectors[tape.pick(selectors.len())]
+        let sel = spaceman.DisplaySelector.Preferred(sel_str.clone())
+        let .Ok(before) = try Config.parse(source) else {
+            return ConfigFuzz.reject_step(mut tape, 0, step, "source invalid before step")
+        }
+        let op = tape.pick(5)
+        if op == 0 {
+            let next_name: Option<str> = if tape.pick(4) == 0 {
+                .None
+            } else {
+                .Some(names[tape.pick(names.len())].clone())
+            }
+            let duplicate_elsewhere = match next_name {
+                .Some(candidate) => before.display_names().entries_cloned().any { entry =>
+                    entry.0 != sel && matches_monitor_ref(entry.1, candidate)
+                }
+                .None => false
+            }
+            match try apply_edit(source, .SetDisplayName { selector: sel.clone(), name: next_name.clone() }) {
+                .Ok(edited) => {
+                    if duplicate_elsewhere {
+                        return ConfigFuzz.reject_step(mut tape, 0, step, "duplicate display name accepted")
+                    }
+                    if !edited.source.contains(CONFIG_FUZZ_SENTINEL) {
+                        return ConfigFuzz.reject_step(mut tape, 0, step, "comment lost on rename")
+                    }
+                    let .Ok(doc) = try Document.parse(edited.source) else {
+                        return ConfigFuzz.reject_step(mut tape, 0, step, "Document.parse failed")
+                    }
+                    let .Ok(from_doc) = try Config.from_document(doc) else {
+                        return ConfigFuzz.reject_step(mut tape, 0, step, "Config.from_document failed")
+                    }
+                    if from_doc != edited.config {
+                        return ConfigFuzz.reject_step(mut tape, 0, step, "Document/Config mismatch")
+                    }
+                    source = edited.source
+                }
+                .Err(_) => {
+                    if !duplicate_elsewhere {
+                        return ConfigFuzz.reject_step(mut tape, 0, step, "valid rename rejected")
+                    }
+                }
+            }
+        } else if op == 1 {
+            let bundle = bundles[tape.pick(bundles.len())]
+            let edit: Edit = .ToggleDisplayApp {
+                selector: sel.clone()
+                bundle_id: .Some(bundle.clone())
+            }
+            let .Ok(once) = try apply_edit(source, edit) else {
+                return ConfigFuzz.reject_step(mut tape, 0, step, "first ToggleDisplayApp failed")
+            }
+            let .Ok(twice) = try apply_edit(once.source, edit) else {
+                return ConfigFuzz.reject_step(mut tape, 0, step, "second ToggleDisplayApp failed")
+            }
+            let probe = ConfigFuzz.window_with_title(.None)
+            let before_had = before.route_monitor(bundle, probe).is_some()
+            let once_has = once.config.route_monitor(bundle, probe).is_some()
+            let twice_has = twice.config.route_monitor(bundle, probe).is_some()
+            if !before_had && (!once_has || twice_has) {
+                return ConfigFuzz.reject_step(mut tape, 0, step, "ToggleDisplayApp involution violated")
+            }
+            source = once.source
+        } else if op == 2 {
+            let ws = ConfigFuzz.pick_workspace(mut tape)
+            let target_ref = before.display_name_for(sel) ?? sel_str.clone()
+            let .Ok(edited) = try apply_edit(source, .SetWorkspaceMonitor {
+                workspace: ws
+                selector: spaceman.DisplaySelector.parse(target_ref)
+            }) else {
+                return ConfigFuzz.reject_step(mut tape, 0, step, "SetWorkspaceMonitor failed")
+            }
+            source = edited.source
+        } else if op == 3 {
+            let mode: Option<spaceman.LayoutMode> = match tape.pick(3) {
+                0 => .None
+                1 => .Some(.Dwindle)
+                _ => .Some(.Columns)
+            }
+            let .Ok(edited) = try apply_edit(source, .SetDisplayLayout {
+                selector: sel
+                mode
+            }) else {
+                return ConfigFuzz.reject_step(mut tape, 0, step, "SetDisplayLayout failed")
+            }
+            source = edited.source
+        } else {
+            let .Ok(edited) = try apply_edit(source, .ToggleDisplayApp {
+                selector: sel
+                bundle_id: .None
+            }) else {
+                return ConfigFuzz.reject_step(mut tape, 0, step, "clear ToggleDisplayApp failed")
+            }
+            source = edited.source
+        }
+    }
+    true
+}
+
+test "property: virtual display names, splits, and app routes preserve referential integrity and involution" {
+    verify.property(verify.TrialOptions {
+        name: "Config.virtual_display_lifecycle"
+        seed: 0x50AC_C104u64
+        trials: 150u64
+        shrink_replays: 64u64
+    }) { tape => ConfigFuzz.virtual_display_lifecycle_trial(mut tape) }
 }
