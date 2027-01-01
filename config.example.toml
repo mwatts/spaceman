@@ -80,7 +80,14 @@ outer = 0
 # split_main = 2
 #
 # [settings.displays."37D8832A-2D66-02CA-B9F7-8F30A301B230#1"]
+# name = "Chat"
 # layout = "columns"
+#
+# # Route apps directly to a named virtual display:
+# [[rules]]
+# bundle_id = "com.tinyspeck.slackmacgap"
+# action = "route"
+# monitor = "Chat"
 #
 # [settings.displays.secondary.gaps]
 # top = 40

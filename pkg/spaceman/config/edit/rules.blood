@@ -182,9 +182,14 @@ priv fn RuleEdit.read_rules(root: toml.Value) -> Vec<RuleEntry> fails { Error } 
             .Some(value) => .Some(decode_toml_workspace_id(value, "rules.workspace")?)
             .None => .None
         }
-        let disposition = validate_rule_action(action_name, workspace)?
+        let monitor: Option<str> = match item.get("monitor") {
+            .Some(value) => .Some(decode_toml_str(value, "rules.monitor")?)
+            .None => .None
+        }
+        let (disposition, parsed_monitor) = validate_rule_action(action_name, workspace, monitor)?
         let action: spaceman.RuleAction = match disposition {
             .Route(target) => .Route { workspace: target }
+            .Managed if parsed_monitor.is_some() => .RouteMonitor
             .Floating => .Float
             .Pinned => .Pin
             .Tiled => .Tile
@@ -201,6 +206,7 @@ priv fn RuleEdit.read_rules(root: toml.Value) -> Vec<RuleEntry> fails { Error } 
             exact_title: move exact_title
             title_contains: move title_contains
             action
+            monitor: move monitor
             every_window
         })
     }
@@ -254,7 +260,7 @@ priv fn RuleEdit.find_matching_rule(
 
 priv fn RuleEdit.rule_action_name(action: spaceman.RuleAction) -> str {
     match action {
-        .Route => "route"
+        .Route | .RouteMonitor => "route"
         .Float => "float"
         .Pin => "pin"
         .Tile => "tile"
@@ -288,11 +294,105 @@ priv fn RuleEdit.set_rule_action(
     let name = RuleEdit.rule_action_name(action)
     let next = set_toml_string(source, "rules[$index].action", name)?
     match action {
-        .Route { workspace } =>
-            set_toml_raw(next, "rules[$index].workspace", format_workspace_literal(workspace))?
+        .Route { workspace } => {
+            let without_monitor = remove_path(next, "rules[$index].monitor", TOML_SPEC)?
+            set_toml_raw(without_monitor, "rules[$index].workspace", format_workspace_literal(workspace))?
+        }
+        .RouteMonitor => next
         .Float | .Pin | .Tile | .Ignore => {
             let without_workspace = remove_path(next, "rules[$index].workspace", TOML_SPEC)?
-            remove_path(without_workspace, "rules[$index].windows", TOML_SPEC)?
+            let without_monitor = remove_path(without_workspace, "rules[$index].monitor", TOML_SPEC)?
+            remove_path(without_monitor, "rules[$index].windows", TOML_SPEC)?
+        }
+    }
+}
+
+priv fn RuleEdit.display_aliases(
+    parsed: Config,
+    selector: spaceman.DisplaySelector,
+) -> (str, Vec<str>) {
+    let raw = selector.to_str()
+    let aliases: Vec<str> = [raw.clone()]
+    let canonical = match parsed.display_name_for(selector) {
+        .Some(custom_name) => {
+            aliases.push(custom_name.clone())
+            custom_name
+        }
+        .None => {
+            let folded = spaceman.lowercased_unicode(spaceman.trimmed_unicode(raw))
+            for entry in parsed.display_names().entries_cloned() {
+                if spaceman.lowercased_unicode(spaceman.trimmed_unicode(entry.1)) == folded {
+                    aliases.push(entry.0.to_str())
+                    return (entry.1.clone(), move aliases)
+                }
+            }
+            raw
+        }
+    }
+    (canonical, move aliases)
+}
+
+priv fn RuleEdit.rule_targets_display(rule: RuleEntry, aliases: [str]) -> bool {
+    let .Some(monitor) = rule.monitor else { return false }
+    aliases.any { alias => matches_monitor_ref(monitor, alias) }
+}
+
+/// Associates or removes an app-wide `route` rule for a display (`selector`).
+/// When `bundle_id` is `.None`, removes all app-wide monitor associations for `selector`.
+priv fn apply_toggle_display_app(
+    source: str,
+    parsed: Config,
+    selector: spaceman.DisplaySelector,
+    bundle_id: Option<str>,
+) -> str fails { Error } {
+    let raw_selector = selector.to_str()
+    if spaceman.trimmed_unicode(raw_selector).is_empty() {
+        fail Error { kind: .Invalid, message: "display selector cannot be empty" }
+    }
+    let (target_label, aliases) = RuleEdit.display_aliases(parsed, selector)
+    let root = parse_toml(source)?
+    let rules = RuleEdit.read_rules(root)?
+    match bundle_id {
+        .None => {
+            let current = source.clone()
+            let i = rules.len()
+            while i > 0 {
+                i -= 1
+                let rule = rules[i]
+                if RuleEdit.is_app_wide(rule)
+                    && RuleEdit.rule_targets_display(rule, aliases.view_of())
+                {
+                    if rule.action is .Route { .. } {
+                        current = remove_path(current, "rules[$i].monitor", TOML_SPEC)?
+                    } else {
+                        current = remove_array_table(current, "rules", i, TOML_SPEC)?
+                    }
+                }
+            }
+            current
+        }
+        .Some(target_bundle) => {
+            validate_bundle_id(target_bundle)?
+            if RuleEdit.find_matching_rule(rules.view_of(), target_bundle, .None, .None) is .Some(index) {
+                let existing = rules[index]
+                if RuleEdit.rule_targets_display(existing, aliases.view_of()) {
+                    if existing.action is .Route { .. } {
+                        return remove_path(source, "rules[$index].monitor", TOML_SPEC)?
+                    }
+                    return remove_array_table(source, "rules", index, TOML_SPEC)?
+                }
+                let s1 = set_toml_string(source, "rules[$index].action", "route")?
+                let s2 = remove_path(s1, "rules[$index].workspace", TOML_SPEC)?
+                let s3 = set_toml_string(s2, "rules[$index].monitor", target_label)?
+                return RuleEdit.sort_rule_keys(s3, index)?
+            }
+            let fields: Vec<(str, str)> = [
+                ("bundle_id", toml.format_toml_string(target_bundle)),
+                ("action", toml.format_toml_string("route")),
+                ("monitor", toml.format_toml_string(target_label)),
+            ]
+            let inserted = insert_array_table(source, "rules", rules.len(), fields.view_of(), TOML_SPEC)?
+            RuleEdit.settle_rule_order(inserted, target_bundle)?
         }
     }
 }
@@ -304,8 +404,9 @@ priv fn RuleEdit.key_rank(key: str) -> u64 {
     else if key == "title_contains" { 2 }
     else if key == "action" { 3 }
     else if key == "workspace" { 4 }
-    else if key == "windows" { 5 }
-    else { 6 }
+    else if key == "monitor" { 5 }
+    else if key == "windows" { 6 }
+    else { 7 }
 }
 
 priv fn RuleEdit.compare_rank(left: (u64, u64), right: (u64, u64)) -> std.Ordering {
@@ -374,7 +475,7 @@ priv fn RuleEdit.sort_rule_keys(source: str, index: u64) -> str fails { Error } 
             let rank = if entry.keys.len() == 1 {
                 RuleEdit.key_rank(entry.keys[0].name)
             } else {
-                6
+                7
             }
             let position = slots.len()
             let start = attached_entry_start(items, item_index)

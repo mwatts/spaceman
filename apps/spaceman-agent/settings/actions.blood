@@ -28,8 +28,9 @@ priv fn apply_edited_config_to_host(
         if config_slot.take() is .Some(next_config) {
             let splits_changed = s.config.display_splits() != next_config.display_splits()
             let layouts_changed = s.config.display_layouts() != next_config.display_layouts()
+            let names_changed = s.config.display_names() != next_config.display_names()
             s.config = move next_config
-            if splits_changed || layouts_changed {
+            if splits_changed || layouts_changed || names_changed {
                 s.sticky_dirty = true
                 s.settings.displays_dirty = true
             }
@@ -499,6 +500,24 @@ priv fn handle_settings_action(
                 mode
             },
             .Some(.Retile),
+        )
+        .SetDisplayName { selector, name } => apply_settings_config_edit(
+            state,
+            paths,
+            .SetDisplayName {
+                selector: spaceman.DisplaySelector.parse(selector)
+                name
+            },
+            .Some(.Retile),
+        )
+        .ToggleDisplayApp { selector, bundle_id } => apply_settings_config_edit(
+            state,
+            paths,
+            .ToggleDisplayApp {
+                selector: spaceman.DisplaySelector.parse(selector)
+                bundle_id
+            },
+            .None,
         )
         .SetSpacing { spacing } => apply_settings_config_edit(
             state,

@@ -254,6 +254,7 @@ pub fn WorkspaceRuntime.replace_config(
         || config.display_gaps() != runtime.config.display_gaps()
         || config.layout() != runtime.config.layout()
         || config.display_layouts() != runtime.config.display_layouts()
+        || config.display_names() != runtime.config.display_names()
     {
         mark_all_exact_spacing(mut runtime)
     }

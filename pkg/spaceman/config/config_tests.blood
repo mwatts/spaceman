@@ -899,7 +899,7 @@ test "per-display gaps reject invalid selectors, types, unknown fields, and out-
         ),
         (
             "[settings.displays.secondary]\nbogus = 1",
-            "unknown field `bogus`, expected one of `gaps`, `layout`, `splits`, `split_axis`, `split_main`",
+            "unknown field `bogus`, expected one of `name`, `gaps`, `layout`, `splits`, `split_axis`, `split_main`",
         ),
         (
             "[settings.displays.secondary.gaps]\nbogus = 1",
@@ -999,6 +999,86 @@ test "config rejects invalid display splits and layouts" {
         (
             "[settings.displays.\"UUID#1\"]\nsplits = [1, 1]",
             "settings.displays.UUID#1 cannot split a virtual display",
+        ),
+    ]
+    for (body, expected) in cases {
+        let result = try Config.parse("version = 1\n$body\n")
+        assert result.err() == .Some(Error { kind: .Invalid, message: expected.clone() })
+    }
+}
+
+test "config parses custom display names and monitor-routed rules" {
+    let source = """
+version = 1
+
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+
+[settings.displays."UW-UUID#1"]
+name = "Chat"
+layout = "columns"
+
+[settings.displays."UW-UUID#2"]
+name = "Code"
+
+[[rules]]
+bundle_id = "com.tinyspeck.slackmacgap"
+action = "route"
+monitor = "Chat"
+
+[[rules]]
+bundle_id = "com.apple.Terminal"
+action = "route"
+workspace = 2
+monitor = "Code"
+windows = "all"
+"""
+    let config = Config.parse(source)?
+    assert config.has_display_names()
+    assert config.display_name_for(.Preferred("UW-UUID#1")) == .Some("Chat")
+    assert config.display_name_for(.Preferred("UW-UUID#2")) == .Some("Code")
+
+    let win = sample_config_window(.None)
+    assert config.route_monitor("com.tinyspeck.slackmacgap", win) == .Some(.Preferred("Chat"))
+    assert config.patch("com.tinyspeck.slackmacgap", win).home == .None
+    assert !config.routes_every_window("com.tinyspeck.slackmacgap", win)
+
+    assert config.route_monitor("com.apple.Terminal", win) == .Some(.Preferred("Code"))
+    assert config.patch("com.apple.Terminal", win).home == .Some(spaceman.WorkspaceId.two())
+    assert config.routes_every_window("com.apple.Terminal", win)
+
+    let monitor_rules = config.app_monitor_rules()
+    assert monitor_rules.len() == 2
+    assert monitor_rules[0] == ("com.tinyspeck.slackmacgap", .Preferred("Chat"))
+    assert monitor_rules[1] == ("com.apple.Terminal", .Preferred("Code"))
+}
+
+test "config rejects invalid display names and rule monitors" {
+    let cases: [(str, str)] = [
+        (
+            "[settings.displays.\"UW#1\"]\nname = \"   \"",
+            "settings.displays.UW#1.name cannot be empty",
+        ),
+        (
+            "[settings.displays.\"UW#1\"]\nname = \"Bad#Name\"",
+            "settings.displays.UW#1.name cannot contain `#`",
+        ),
+        (
+            "[settings.displays.\"UW#1\"]\nname = \"Main\"",
+            "settings.displays.UW#1.name cannot be reserved role `main`",
+        ),
+        (
+            "[settings.displays.\"UW#1\"]\nname = \"Chat\"\n[settings.displays.\"UW#2\"]\nname = \"chat\"",
+            "display name `chat` is used by more than one display",
+        ),
+        (
+            "[[rules]]\nbundle_id = \"com.example.x\"\naction = \"float\"\nmonitor = \"Chat\"",
+            "float rule cannot specify monitor",
+        ),
+        (
+            "[[rules]]\nbundle_id = \"com.example.x\"\naction = \"route\"\nmonitor = \"  \"",
+            "route rule monitor cannot be empty",
         ),
     ]
     for (body, expected) in cases {

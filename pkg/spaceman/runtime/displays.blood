@@ -71,15 +71,70 @@ pub fn DisplayOutputs.split_for(
     found
 }
 
-/// Expands configured physical display splits into top-level virtual `DisplayOutput` slices.
+priv fn DisplayOutputs.custom_name_for_virtual(
+    config: spaceman.config.Config,
+    virtual_id: str,
+    default_name: str,
+) -> Option<str> {
+    if !config.has_display_names() {
+        return .None
+    }
+    if config.display_name_for(.Preferred(virtual_id.clone())) is .Some(name) {
+        return .Some(name)
+    }
+    if !default_name.is_empty() {
+        if config.display_name_for(.Preferred(default_name.clone())) is .Some(name) {
+            return .Some(name)
+        }
+    }
+    .None
+}
+
+priv fn DisplayOutputs.custom_name_for_physical(
+    outputs: DisplayOutputs,
+    config: spaceman.config.Config,
+    display: DisplayOutput,
+) -> Option<str> {
+    if !config.has_display_names() {
+        return .None
+    }
+    let found: Option<str> = .None
+    let role: Option<spaceman.DisplaySelector> = if display.is_main {
+        .Some(.Main)
+    } else if outputs.secondary() is .Some(secondary) && secondary.id == display.id {
+        .Some(.Secondary)
+    } else {
+        .None
+    }
+    if role is .Some(selector) {
+        if config.display_name_for(selector) is .Some(name) {
+            found = .Some(name)
+        }
+    }
+    if !display.name.is_empty() {
+        if config.display_name_for(.Preferred(display.name.clone())) is .Some(name) {
+            found = .Some(name)
+        }
+    }
+    if !display.id.is_empty() && display.id != display.name {
+        if config.display_name_for(.Preferred(display.id.clone())) is .Some(name) {
+            found = .Some(name)
+        }
+    }
+    found
+}
+
+/// Expands configured physical display splits into top-level virtual `DisplayOutput` slices and
+/// applies custom display names.
 ///
-/// Returns `outputs` unchanged when no splits are configured. Skips splitting any physical display
-/// whose slices would fall below `320x240` pt or push total displays past `HUD_MAX_DISPLAYS` (`8`).
+/// Returns `outputs` unchanged when no splits or custom display names are configured. Skips
+/// splitting any physical display whose slices would fall below `320x240` pt or push total
+/// displays past `HUD_MAX_DISPLAYS` (`8`).
 pub fn DisplayOutputs.apply_virtual_splits(
     outputs: DisplayOutputs,
     config: spaceman.config.Config,
 ) -> DisplayOutputs {
-    if !config.has_display_splits() {
+    if !config.has_display_splits() && !config.has_display_names() {
         return outputs.clone()
     }
     let raw_displays = outputs.displays()
@@ -87,7 +142,7 @@ pub fn DisplayOutputs.apply_virtual_splits(
     let total = raw_displays.len()
     let expanded = Vec.with_capacity<DisplayOutput>(total)
     let expanded_bounds = Vec.with_capacity<spaceman.Rect>(total)
-    let any_split = false
+    let any_changed = false
     for i in 0..raw_displays.len() {
         let display = raw_displays[i]
         let full = if i < raw_screens.len() { raw_screens[i] } else { display.frame }
@@ -98,12 +153,19 @@ pub fn DisplayOutputs.apply_virtual_splits(
                 let slice_bounds = split.partition(full)
                 if slice_frames.len() == split.count() && slice_bounds.len() == split.count() {
                     total = total + extra
-                    any_split = true
+                    any_changed = true
                     for s in 0..split.count() {
                         let slice_num = (s + 1).to_u8()
+                        let virtual_id = spaceman.DisplaySplit.virtual_id(display.id, slice_num)
+                        let default_name = spaceman.DisplaySplit.virtual_name(display.name, slice_num)
+                        let effective_name = DisplayOutputs.custom_name_for_virtual(
+                            config,
+                            virtual_id,
+                            default_name,
+                        ) ?? default_name
                         expanded.push(DisplayOutput {
-                            id: spaceman.DisplaySplit.virtual_id(display.id, slice_num)
-                            name: spaceman.DisplaySplit.virtual_name(display.name, slice_num)
+                            id: move virtual_id
+                            name: move effective_name
                             frame: slice_frames[s]
                             is_main: display.is_main && slice_num == split.main_slice()
                             physical_id: .Some(display.id.clone())
@@ -115,10 +177,22 @@ pub fn DisplayOutputs.apply_virtual_splits(
                 }
             }
         }
-        expanded.push(display.clone())
+        if DisplayOutputs.custom_name_for_physical(outputs, config, display) is .Some(custom_name) {
+            any_changed = true
+            expanded.push(DisplayOutput {
+                id: display.id.clone()
+                name: move custom_name
+                frame: display.frame
+                is_main: display.is_main
+                physical_id: .None
+                physical_name: .Some(display.name.clone())
+            })
+        } else {
+            expanded.push(display.clone())
+        }
         expanded_bounds.push(full)
     }
-    if !any_split {
+    if !any_changed {
         return outputs.clone()
     }
     match try DisplayOutputs.with_bounds(move expanded, move expanded_bounds) {

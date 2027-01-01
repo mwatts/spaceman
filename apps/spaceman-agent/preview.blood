@@ -1011,9 +1011,9 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
         snapshot.displays = [
             spaceman.macos.SettingsWindow.Display {
                 selector: "main"
-                label: "Main"
-                title: "Main display"
-                caption: "Dell U4025QW (2 from left)"
+                label: "Code"
+                title: "Code"
+                caption: "Virtual display · inside Dell U4025QW"
                 is_builtin: false
                 connected: true
                 width: 2560
@@ -1021,9 +1021,9 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
             },
             spaceman.macos.SettingsWindow.Display {
                 selector: "secondary"
-                label: "Secondary"
-                title: "Dell U4025QW (1 from left)"
-                caption: "Dell U4025QW (1)"
+                label: "Chat"
+                title: "Chat"
+                caption: "Virtual display · inside Dell U4025QW"
                 is_builtin: false
                 connected: true
                 width: 1280
@@ -1031,9 +1031,9 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
             },
             spaceman.macos.SettingsWindow.Display {
                 selector: "UW-PREVIEW-UUID#3"
-                label: "Display 3"
-                title: "Dell U4025QW (3 from left)"
-                caption: "Dell U4025QW (3)"
+                label: "Reference"
+                title: "Reference"
+                caption: "Virtual display · inside Dell U4025QW"
                 is_builtin: false
                 connected: true
                 width: 1280
@@ -1056,16 +1056,25 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
                         weight: 1u8
                         layout_override: .Some(.Columns)
                         effective_layout: .Columns
+                        custom_name: .Some("Chat")
+                        display_name: "Chat"
+                        routed_apps: [BUNDLE_MESSAGES, BUNDLE_MAIL]
                     },
                     spaceman.macos.SettingsWindow.PhysicalSlice {
                         weight: 2u8
                         layout_override: .None
                         effective_layout: .Dwindle
+                        custom_name: .Some("Code")
+                        display_name: "Code"
+                        routed_apps: [BUNDLE_TERMINAL]
                     },
                     spaceman.macos.SettingsWindow.PhysicalSlice {
                         weight: 1u8
                         layout_override: .Some(.Columns)
                         effective_layout: .Columns
+                        custom_name: .Some("Reference")
+                        display_name: "Reference"
+                        routed_apps: [BUNDLE_SAFARI, BUNDLE_NOTES]
                     },
                 ]
             },
@@ -1078,9 +1087,9 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
         snapshot.displays = [
             spaceman.macos.SettingsWindow.Display {
                 selector: "main"
-                label: "Main"
-                title: "Main display"
-                caption: "Dell U4025QW (2 from left)"
+                label: "Code"
+                title: "Code"
+                caption: "Virtual display · inside Dell U4025QW"
                 is_builtin: false
                 connected: true
                 width: 2560
@@ -1088,9 +1097,9 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
             },
             spaceman.macos.SettingsWindow.Display {
                 selector: "secondary"
-                label: "Secondary"
-                title: "Dell U4025QW (1 from left)"
-                caption: "Dell U4025QW (1)"
+                label: "Chat"
+                title: "Chat"
+                caption: "Virtual display · inside Dell U4025QW"
                 is_builtin: false
                 connected: true
                 width: 1280
@@ -1098,9 +1107,9 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
             },
             spaceman.macos.SettingsWindow.Display {
                 selector: "UW-PREVIEW-UUID#3"
-                label: "Display 3"
-                title: "Dell U4025QW (3 from left)"
-                caption: "Dell U4025QW (3)"
+                label: "Reference"
+                title: "Reference"
+                caption: "Virtual display · inside Dell U4025QW"
                 is_builtin: false
                 connected: true
                 width: 1280
@@ -1123,16 +1132,25 @@ priv fn build_settings_preview_spec(name: str) -> Option<PreviewSpec> {
                         weight: 1u8
                         layout_override: .Some(.Columns)
                         effective_layout: .Columns
+                        custom_name: .Some("Chat")
+                        display_name: "Chat"
+                        routed_apps: [BUNDLE_MESSAGES, BUNDLE_MAIL]
                     },
                     spaceman.macos.SettingsWindow.PhysicalSlice {
                         weight: 2u8
                         layout_override: .None
                         effective_layout: .Dwindle
+                        custom_name: .Some("Code")
+                        display_name: "Code"
+                        routed_apps: [BUNDLE_TERMINAL]
                     },
                     spaceman.macos.SettingsWindow.PhysicalSlice {
                         weight: 1u8
                         layout_override: .Some(.Columns)
                         effective_layout: .Columns
+                        custom_name: .Some("Reference")
+                        display_name: "Reference"
+                        routed_apps: [BUNDLE_SAFARI, BUNDLE_NOTES]
                     },
                 ]
             },

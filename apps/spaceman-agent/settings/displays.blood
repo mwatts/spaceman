@@ -7,6 +7,8 @@ priv struct ConnectedDisplayEntry {
     priv selector: str
     priv id: str
     priv name: str
+    priv physical_name: Option<str>
+    priv is_virtual: bool
     priv frame: spaceman.Rect
     priv is_main: bool
     priv is_secondary: bool
@@ -104,10 +106,23 @@ priv fn settings_builtin_choice(
 }
 
 /// Subtitle for a `Connected displays` row under `per_display_workspaces` (matches oracle
-/// `agent/src/panes/workspaces.rs::per_display_row`).
-priv fn settings_per_display_subtitle(name: str, title: str, fallback: str) -> str {
-    if !name.is_empty() && name != title {
-        name.clone()
+/// `agent/src/panes/workspaces.rs::per_display_row`, adding virtual hardware provenance).
+priv fn settings_per_display_subtitle(
+    entry: Option<ConnectedDisplayEntry>,
+    title: str,
+    fallback: str,
+) -> str {
+    let .Some(found) = entry else {
+        return fallback.clone()
+    }
+    if found.is_virtual {
+        return match found.physical_name {
+            .Some(parent) if !parent.is_empty() => "Virtual display · inside $parent"
+            _ => "Virtual display"
+        }
+    }
+    if !found.name.is_empty() && found.name != title {
+        found.name.clone()
     } else {
         fallback.clone()
     }
@@ -131,6 +146,8 @@ priv fn settings_build_display_choices(
                 selector
                 id: item.id.clone()
                 name: item.name.clone()
+                physical_name: item.physical_name.clone()
+                is_virtual: item.is_virtual()
                 frame: item.frame
                 is_main: item.is_main
                 is_secondary
@@ -216,24 +233,22 @@ priv fn settings_build_display_choices(
         }
     }
     if pool_mode is .PerDisplay {
-        let main_name = match main_entry {
-            .Some(found) => found.name.clone()
-            .None => ""
+        if main_entry is .Some(found) && found.is_virtual && !found.name.is_empty() {
+            choices[0].display.title = found.name.clone()
         }
-        let main_caption = settings_per_display_subtitle(main_name, choices[0].display.title, "")
+        let main_caption = settings_per_display_subtitle(main_entry, choices[0].display.title, "")
         choices[0].display.caption = main_caption
-        let secondary_name = match secondary_entry {
-            .Some(found) => found.name.clone()
-            .None => ""
+        if secondary_entry is .Some(found) && found.is_virtual && !found.name.is_empty() {
+            choices[1].display.title = found.name.clone()
         }
         let secondary_caption =
-            settings_per_display_subtitle(secondary_name, choices[1].display.title, "")
+            settings_per_display_subtitle(secondary_entry, choices[1].display.title, "")
         choices[1].display.caption = secondary_caption
         for i in 0..extras.len() {
             let index = i + 2u64
             let position = index + 1u64
             let caption = settings_per_display_subtitle(
-                extras[i].name,
+                .Some(extras[i].clone()),
                 choices[index].display.title,
                 "Display $position",
             )
@@ -330,7 +345,26 @@ priv fn settings_build_workspaces(
     out
 }
 
-/// Builds the per-physical-display virtual-split and layout view models for Settings > Workspaces.
+priv fn settings_routed_apps_for(
+    rules: [(str, spaceman.DisplaySelector)],
+    aliases: [str],
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in rules {
+        let target = spaceman.lowercased_unicode(spaceman.trimmed_unicode(entry.1.to_str()))
+        let matched = aliases.any { alias =>
+            !alias.is_empty()
+                && spaceman.lowercased_unicode(spaceman.trimmed_unicode(alias)) == target
+        }
+        if matched && !(out.any { existing => spaceman.same_bundle_id(existing, entry.0) }) {
+            out.push(entry.0.clone())
+        }
+    }
+    out
+}
+
+/// Builds the per-physical-display virtual-split, custom name, layout, and routed-app view models
+/// for Settings > Workspaces.
 priv fn settings_build_physical_displays(
     raw_outputs: Option<spaceman.runtime.DisplayOutputs>,
     effective_outputs: Option<spaceman.runtime.DisplayOutputs>,
@@ -340,14 +374,25 @@ priv fn settings_build_physical_displays(
         return []
     }
     let ordered = raw.ordered()
+    let monitor_rules = config.app_monitor_rules()
     let out = Vec.with_capacity<spaceman.macos.SettingsWindow.PhysicalDisplay>(ordered.len())
     for display in move ordered {
         let split = raw.split_for(config, display)
         let phys_selector: spaceman.DisplaySelector = .Preferred(display.id.clone())
+        let phys_custom_name = config.display_name_for(phys_selector)
         let layout_override = config.display_layout_for(phys_selector)
         let effective_layout = match effective_outputs {
             .Some(eff) => eff.layout_for(config, display.frame)
             .None => raw.layout_for(config, display.frame)
+        }
+        let phys_aliases: Vec<str> = [display.id.clone(), display.name.clone()]
+        if phys_custom_name is .Some(custom) {
+            phys_aliases.push(custom.clone())
+        }
+        let phys_routed_apps = if split.is_none() {
+            settings_routed_apps_for(monitor_rules.view_of(), phys_aliases.view_of())
+        } else {
+            []
         }
         let slices: Vec<spaceman.macos.SettingsWindow.PhysicalSlice> = []
         if split is .Some(active_split) {
@@ -355,15 +400,36 @@ priv fn settings_build_physical_displays(
             for j in 0..active_split.count() {
                 let slice_num = (j + 1).to_u8()
                 let virtual_id = spaceman.DisplaySplit.virtual_id(display.id, slice_num)
-                let slice_override = config.display_layout_for(.Preferred(virtual_id))
+                let slice_selector: spaceman.DisplaySelector = .Preferred(virtual_id.clone())
+                let slice_custom_name = config.display_name_for(slice_selector)
+                let slice_override = config.display_layout_for(slice_selector)
                 let slice_effective = match (effective_outputs, j < frames.len()) {
                     (.Some(eff), true) => eff.layout_for(config, frames[j])
                     _ => slice_override ?? layout_override ?? config.layout()
                 }
+                let default_slice_label = "Virtual $slice_num"
+                let display_name = match slice_custom_name {
+                    .Some(custom) => custom.clone()
+                    .None => default_slice_label
+                }
+                let slice_aliases: Vec<str> = [
+                    virtual_id.clone(),
+                    spaceman.DisplaySplit.virtual_name(display.name, slice_num),
+                ]
+                if slice_custom_name is .Some(custom) {
+                    slice_aliases.push(custom.clone())
+                }
+                let slice_apps = settings_routed_apps_for(
+                    monitor_rules.view_of(),
+                    slice_aliases.view_of(),
+                )
                 slices.push(spaceman.macos.SettingsWindow.PhysicalSlice {
                     weight: active_split.weight(j)
                     layout_override: slice_override
                     effective_layout: slice_effective
+                    custom_name: move slice_custom_name
+                    display_name: move display_name
+                    routed_apps: move slice_apps
                 })
             }
         }
@@ -371,12 +437,14 @@ priv fn settings_build_physical_displays(
         out.push(spaceman.macos.SettingsWindow.PhysicalDisplay {
             id: display.id.clone()
             name
+            custom_name: move phys_custom_name
             width: display.frame.width
             height: display.frame.height
             is_main: display.is_main
             is_builtin: settings_display_looks_builtin(display.name)
             layout_override
             effective_layout
+            routed_apps: move phys_routed_apps
             split
             slices: move slices
         })

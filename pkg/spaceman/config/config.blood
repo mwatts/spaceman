@@ -95,6 +95,7 @@ pub struct Config {
     priv display_gaps: std.BTreeMap<spaceman.DisplaySelector, spaceman.Spacing.Gaps>
     priv display_layouts: std.BTreeMap<spaceman.DisplaySelector, spaceman.LayoutMode>
     priv display_splits: std.BTreeMap<spaceman.DisplaySelector, spaceman.DisplaySplit>
+    priv display_names: std.BTreeMap<spaceman.DisplaySelector, str>
     priv shortcuts: spaceman.Shortcuts
 }
 
@@ -110,6 +111,7 @@ pub fn Config.default() -> Config {
         display_gaps: std.BTreeMap.new()
         display_layouts: std.BTreeMap.new()
         display_splits: std.BTreeMap.new()
+        display_names: std.BTreeMap.new()
         shortcuts: spaceman.Shortcuts.default()
     }
 }
@@ -122,8 +124,14 @@ impl std.Default for Config {
 priv struct WindowRule {
     priv matcher: WindowMatcher
     priv action: spaceman.WindowDisposition
+    /// Optional target display selector for a `route` rule (`monitor = "..."`).
+    priv monitor: Option<spaceman.DisplaySelector>
     /// `windows = "all"`: a `route` rule that routes every new window of its app.
     priv every_window: bool
+}
+
+priv fn WindowRule.is_route(rule: WindowRule) -> bool {
+    (rule.action is .Route(_)) || rule.monitor.is_some()
 }
 
 /// User-authored rule matchers (never observed window titles).
@@ -175,6 +183,7 @@ priv struct RawSettings {
 
 /// `[settings.displays.<selector>]`, decoded wide before range validation.
 priv struct RawDisplaySettings {
+    priv name: Option<str> = .None
     priv gaps: RawGaps = RawGaps {}
     priv layout: Option<spaceman.LayoutMode> = .None
     priv splits: Option<Vec<i64>> = .None
@@ -199,6 +208,7 @@ priv struct RawWindowRule {
     priv title_contains: Option<str> = .None
     priv action: str
     priv workspace: Option<spaceman.WorkspaceId> = .None
+    priv monitor: Option<str> = .None
     priv windows: Option<spaceman.RouteWindows> = .None
 }
 
@@ -355,7 +365,9 @@ priv fn decode_toml_display_settings(
         let display = RawDisplaySettings {}
         for field in fields {
             let key = field.key
-            if key == "gaps" {
+            if key == "name" {
+                display.name = .Some(decode_toml_str(field.value, "settings.displays.$selector.name")?)
+            } else if key == "gaps" {
                 display.gaps = RawGaps.from_toml(field.value, "settings.displays.$selector.gaps")?
             } else if key == "layout" {
                 display.layout = .Some(decode_toml_choice(
@@ -392,7 +404,7 @@ priv fn decode_toml_display_settings(
             } else {
                 fail Error {
                     kind: .Invalid
-                    message: "unknown field `$key`, expected one of `gaps`, `layout`, `splits`, `split_axis`, `split_main`"
+                    message: "unknown field `$key`, expected one of `name`, `gaps`, `layout`, `splits`, `split_axis`, `split_main`"
                 }
             }
         }
@@ -645,19 +657,73 @@ priv fn RawDisplaySettings.to_split(
     .Some(split)
 }
 
+/// Validates a user-chosen display name under `[settings.displays.<selector>]`.
+pub fn validate_display_name(raw_name: str, selector: str) -> str fails { Error } {
+    let trimmed = spaceman.trimmed_unicode(raw_name)
+    if trimmed.is_empty() {
+        fail Error {
+            kind: .Invalid
+            message: "settings.displays.$selector.name cannot be empty"
+        }
+    }
+    if std.text.char_count(trimmed) > 64 {
+        fail Error {
+            kind: .Invalid
+            message: "settings.displays.$selector.name must be 64 characters or fewer"
+        }
+    }
+    let bytes: [u8] = trimmed
+    for byte in bytes {
+        if byte == '#' {
+            fail Error {
+                kind: .Invalid
+                message: "settings.displays.$selector.name cannot contain `#`"
+            }
+        }
+        if byte < 0x20u8 || byte == 0x7fu8 {
+            fail Error {
+                kind: .Invalid
+                message: "settings.displays.$selector.name cannot contain control characters"
+            }
+        }
+    }
+    let folded = spaceman.lowercased_unicode(trimmed)
+    if folded == "main" || folded == "secondary" {
+        fail Error {
+            kind: .Invalid
+            message: "settings.displays.$selector.name cannot be reserved role `$folded`"
+        }
+    }
+    trimmed
+}
+
 priv fn RawSettings.display_overrides(
     raw: RawSettings,
 ) -> (
     std.BTreeMap<spaceman.DisplaySelector, spaceman.Spacing.Gaps>,
     std.BTreeMap<spaceman.DisplaySelector, spaceman.LayoutMode>,
     std.BTreeMap<spaceman.DisplaySelector, spaceman.DisplaySplit>,
+    std.BTreeMap<spaceman.DisplaySelector, str>,
 ) fails { Error } {
     let gaps_out = std.BTreeMap.new<spaceman.DisplaySelector, spaceman.Spacing.Gaps>()
     let layouts_out = std.BTreeMap.new<spaceman.DisplaySelector, spaceman.LayoutMode>()
     let splits_out = std.BTreeMap.new<spaceman.DisplaySelector, spaceman.DisplaySplit>()
+    let names_out = std.BTreeMap.new<spaceman.DisplaySelector, str>()
+    let seen_names = std.BTreeSet.new<str>()
     for entry in raw.displays {
         let selector = entry.0
         let parsed_selector = spaceman.DisplaySelector.parse(selector)
+        if entry.1.name is .Some(raw_name) {
+            let valid_name = validate_display_name(raw_name, selector)?
+            let folded = spaceman.lowercased_unicode(valid_name)
+            if !seen_names.insert(move folded) {
+                fail Error {
+                    kind: .Invalid
+                    message: "display name `$valid_name` is used by more than one display"
+                }
+            }
+            names_out.insert(parsed_selector.clone(), move valid_name)
+        }
         let gaps = entry.1.gaps.to_gaps("settings.displays.$selector.gaps")?
         if !gaps.is_empty() {
             gaps_out.insert(parsed_selector.clone(), gaps)
@@ -669,7 +735,7 @@ priv fn RawSettings.display_overrides(
             splits_out.insert(parsed_selector, split)
         }
     }
-    (move gaps_out, move layouts_out, move splits_out)
+    (move gaps_out, move layouts_out, move splits_out, move names_out)
 }
 
 priv fn RawSettings.swipe_fingers(
@@ -710,6 +776,7 @@ priv fn RawWindowRule.from_toml(value: toml.Value) -> RawWindowRule fails { Erro
     let title_contains: Option<str> = .None
     let action: Option<str> = .None
     let workspace: Option<spaceman.WorkspaceId> = .None
+    let monitor: Option<str> = .None
     let windows: Option<spaceman.RouteWindows> = .None
     for entry in entries {
         let key = entry.key
@@ -723,6 +790,8 @@ priv fn RawWindowRule.from_toml(value: toml.Value) -> RawWindowRule fails { Erro
             action = .Some(decode_toml_str(entry.value, "rules.action")?)
         } else if key == "workspace" {
             workspace = .Some(decode_toml_workspace_id(entry.value, "rules.workspace")?)
+        } else if key == "monitor" {
+            monitor = .Some(decode_toml_str(entry.value, "rules.monitor")?)
         } else if key == "windows" {
             windows = .Some(decode_toml_choice(
                 entry.value,
@@ -743,6 +812,7 @@ priv fn RawWindowRule.from_toml(value: toml.Value) -> RawWindowRule fails { Erro
         title_contains: move title_contains
         action: move action_value
         workspace
+        monitor: move monitor
         windows
     }
 }
@@ -921,23 +991,40 @@ pub fn validate_bundle_id(bundle_id: str) fails { Error } {
 priv fn validate_rule_action(
     action: str,
     workspace: Option<spaceman.WorkspaceId>,
-) -> spaceman.WindowDisposition fails { Error } {
+    monitor: Option<str>,
+) -> (spaceman.WindowDisposition, Option<spaceman.DisplaySelector>) fails { Error } {
     if action == "float" {
         if workspace.is_some() { fail Error { kind: .Invalid, message: "float rule cannot specify workspace" } }
-        .Floating
+        if monitor.is_some() { fail Error { kind: .Invalid, message: "float rule cannot specify monitor" } }
+        (.Floating, .None)
     } else if action == "pin" {
         if workspace.is_some() { fail Error { kind: .Invalid, message: "pin rule cannot specify workspace" } }
-        .Pinned
+        if monitor.is_some() { fail Error { kind: .Invalid, message: "pin rule cannot specify monitor" } }
+        (.Pinned, .None)
     } else if action == "ignore" {
         if workspace.is_some() { fail Error { kind: .Invalid, message: "ignore rule cannot specify workspace" } }
-        .Ignored
+        if monitor.is_some() { fail Error { kind: .Invalid, message: "ignore rule cannot specify monitor" } }
+        (.Ignored, .None)
     } else if action == "tile" {
         if workspace.is_some() { fail Error { kind: .Invalid, message: "tile rule cannot specify workspace" } }
-        .Tiled
+        if monitor.is_some() { fail Error { kind: .Invalid, message: "tile rule cannot specify monitor" } }
+        (.Tiled, .None)
     } else if action == "route" {
+        let parsed_monitor: Option<spaceman.DisplaySelector> = match monitor {
+            .Some(raw) => {
+                if spaceman.trimmed_unicode(raw).is_empty() {
+                    fail Error { kind: .Invalid, message: "route rule monitor cannot be empty" }
+                }
+                .Some(spaceman.DisplaySelector.parse(raw))
+            }
+            .None => .None
+        }
         match workspace {
-            .Some(target) => .Route(target)
-            .None => fail Error { kind: .Invalid, message: "route rule requires workspace" }
+            .Some(target) => (.Route(target), move parsed_monitor)
+            .None => match move parsed_monitor {
+                .Some(selector) => (.Managed, .Some(move selector))
+                .None => fail Error { kind: .Invalid, message: "route rule requires workspace" }
+            }
         }
     } else {
         let quoted = spaceman.format_debug_str(action)
@@ -975,8 +1062,9 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
                 fail Error { kind: .Invalid, message: "title_contains cannot be empty" }
             }
         }
-        let action = validate_rule_action(rule.action, rule.workspace)?
-        if rule.windows.is_some() && !(action is .Route(_)) {
+        let (action, monitor) = validate_rule_action(rule.action, rule.workspace, rule.monitor)?
+        let is_route = (action is .Route(_)) || monitor.is_some()
+        if rule.windows.is_some() && !is_route {
             let action_name = rule.action
             fail Error { kind: .Invalid, message: "$action_name rule cannot specify windows" }
         }
@@ -991,6 +1079,7 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
                 title_contains: move lowered_contains
             }
             action
+            monitor: move monitor
             every_window: rule.windows == .Some(.All)
         })
     }
@@ -1053,7 +1142,8 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
     let swipe_fingers = raw.settings.swipe_fingers(legacy_fingers)?
     let swipe_threshold = raw.settings.swipe_threshold()?
     let spacing = raw.settings.spacing()?
-    let (display_gaps, display_layouts, display_splits) = raw.settings.display_overrides()?
+    let (display_gaps, display_layouts, display_splits, display_names) =
+        raw.settings.display_overrides()?
     Config {
         settings: AppSettings {
             hud: raw.settings.hud
@@ -1082,6 +1172,7 @@ pub fn Config.parse(source: str) -> Config fails { Error } {
         display_gaps: move display_gaps
         display_layouts: move display_layouts
         display_splits: move display_splits
+        display_names: move display_names
         shortcuts: move shortcuts
     }
 }
@@ -1290,6 +1381,50 @@ pub fn Config.display_split_for(
     config.display_splits.get_cloned(selector)
 }
 
+/// Whether any `[settings.displays.<selector>] name` custom label is configured.
+pub fn Config.has_display_names(config: Config) -> bool {
+    !config.display_names.is_empty()
+}
+
+/// Custom display names keyed by parsed `DisplaySelector`.
+pub fn Config.display_names(
+    config: Config,
+) -> view std.BTreeMap<spaceman.DisplaySelector, str> {
+    config.display_names
+}
+
+/// The configured custom name for `selector`, if any.
+pub fn Config.display_name_for(
+    config: Config,
+    selector: spaceman.DisplaySelector,
+) -> Option<str> {
+    config.display_names.get_cloned(selector)
+}
+
+/// The target display selector from the `route` rule matching `window`, if any.
+/// Reads `window.title` in memory only.
+pub fn Config.route_monitor(
+    config: Config,
+    bundle_id: str,
+    window: spaceman.ObservedWindow,
+) -> Option<spaceman.DisplaySelector> {
+    let .Some(index) = config.matching_rule_index(bundle_id, window) else { return .None }
+    config.rules[index].monitor.clone()
+}
+
+/// App-wide `route` rules targeting a display (`monitor = "..."`), in config order.
+pub fn Config.app_monitor_rules(config: Config) -> Vec<(str, spaceman.DisplaySelector)> {
+    let out: Vec<(str, spaceman.DisplaySelector)> = []
+    for rule in config.rules {
+        if !rule.matcher.matches_titles() {
+            if rule.matcher.bundle_id is .Some(bundle_id) && rule.monitor is .Some(selector) {
+                out.push((bundle_id.clone(), selector.clone()))
+            }
+        }
+    }
+    out
+}
+
 priv fn Config.matching_rule_index(
     config: Config,
     bundle_id: str,
@@ -1340,7 +1475,7 @@ pub fn Config.routes_every_window(
 ) -> bool {
     let .Some(index) = config.matching_rule_index(bundle_id, window) else { return false }
     let rule = config.rules[index]
-    (rule.action is .Route(_)) && (rule.matcher.matches_titles() || rule.every_window)
+    rule.is_route() && (rule.matcher.matches_titles() || rule.every_window)
 }
 
 /// Whether `window` matched a title-specific `route` rule rather than a bundle-level one.
@@ -1352,7 +1487,7 @@ pub fn Config.matches_title_route(
 ) -> bool {
     let .Some(index) = config.matching_rule_index(bundle_id, window) else { return false }
     let rule = config.rules[index]
-    (rule.action is .Route(_)) && rule.matcher.matches_titles()
+    rule.is_route() && rule.matcher.matches_titles()
 }
 
 /// Configured display selector for `workspace`, or its built-in default assignment.

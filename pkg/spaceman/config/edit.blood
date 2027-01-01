@@ -22,6 +22,7 @@ pub struct RuleEntry {
     pub exact_title: Option<str>
     pub title_contains: Option<str>
     pub action: spaceman.RuleAction
+    pub monitor: Option<str> = .None
     pub every_window: bool
 }
 
@@ -45,6 +46,8 @@ pub enum Edit {
     SetLayout { mode: spaceman.LayoutMode }
     SetDisplayLayout { selector: spaceman.DisplaySelector, mode: Option<spaceman.LayoutMode> }
     SetDisplaySplit { selector: spaceman.DisplaySelector, split: Option<spaceman.DisplaySplit> }
+    SetDisplayName { selector: spaceman.DisplaySelector, name: Option<str> }
+    ToggleDisplayApp { selector: spaceman.DisplaySelector, bundle_id: Option<str> }
     /// Writes `settings.update_channel` explicitly when `.Some` (including `"stable"`, so
     /// beta-stamped builds can opt out of beta), or removes the key when `.None`.
     SetUpdateChannel { channel: Option<spaceman.UpdateChannel> }
@@ -148,6 +151,9 @@ pub fn apply_edit(source: str, edit: Edit) -> EditedConfig fails { Error } {
         )?
         .SetDisplayLayout { selector, mode } => Edit.apply_display_layout(source, selector, mode)?
         .SetDisplaySplit { selector, split } => Edit.apply_display_split(source, selector, split)?
+        .SetDisplayName { selector, name } => Edit.apply_display_name(source, parsed, selector, name)?
+        .ToggleDisplayApp { selector, bundle_id } =>
+            apply_toggle_display_app(source, parsed, selector, bundle_id)?
         .SetUpdateChannel { channel } => {
             let raw: Option<str> = match channel {
                 .Some(value) => .Some(toml.format_toml_string(value.to_str()))
@@ -296,6 +302,84 @@ priv fn Edit.apply_display_layout(
         .None => .None
     }
     Edit.set_display_key(source, table, "layout", raw)?
+}
+
+priv fn matches_monitor_ref(candidate: str, target: str) -> bool {
+    spaceman.lowercased_unicode(spaceman.trimmed_unicode(candidate))
+        == spaceman.lowercased_unicode(spaceman.trimmed_unicode(target))
+}
+
+priv fn Edit.rename_monitor_references(
+    source: str,
+    old_refs: [str],
+    new_ref: str,
+) -> str fails { Error } {
+    let current = source.clone()
+    let root = parse_toml(current)?
+    if root.get("rules") is .Some(.Array(items)) {
+        for index in 0..items.len() {
+            if items[index].get("monitor") is .Some(.Str(existing)) {
+                let matched = old_refs.any { old_ref => matches_monitor_ref(existing, old_ref) }
+                if matched && existing != new_ref {
+                    current = set_toml_string(current, "rules[$index].monitor", new_ref)?
+                }
+            }
+        }
+    }
+    let updated_root = parse_toml(current)?
+    if updated_root.get("workspaces") is .Some(.Array(items)) {
+        for index in 0..items.len() {
+            if items[index].get("monitor") is .Some(.Str(existing)) {
+                let matched = old_refs.any { old_ref => matches_monitor_ref(existing, old_ref) }
+                if matched && existing != new_ref {
+                    current = set_toml_string(current, "workspaces[$index].monitor", new_ref)?
+                }
+            }
+        }
+    }
+    current
+}
+
+priv fn Edit.apply_display_name(
+    source: str,
+    parsed: Config,
+    selector: spaceman.DisplaySelector,
+    name: Option<str>,
+) -> str fails { Error } {
+    let raw_selector = selector.to_str()
+    let table = Edit.display_table_path(selector)?
+    let normalized: Option<str> = match name {
+        .Some(raw) => {
+            let trimmed = spaceman.trimmed_unicode(raw)
+            if trimmed.is_empty() {
+                .None
+            } else {
+                .Some(validate_display_name(trimmed, raw_selector)?)
+            }
+        }
+        .None => .None
+    }
+    let raw_value: Option<str> = match normalized {
+        .Some(valid) => .Some(toml.format_toml_string(valid))
+        .None => .None
+    }
+    let with_name = Edit.set_display_key(source, table, "name", raw_value)?
+    let old_name = parsed.display_name_for(selector)
+    let old_refs: Vec<str> = []
+    if old_name is .Some(prev) {
+        old_refs.push(prev.clone())
+    }
+    if normalized.is_some() {
+        old_refs.push(raw_selector.clone())
+    }
+    let next_ref = match normalized {
+        .Some(valid) => valid.clone()
+        .None => raw_selector
+    }
+    if old_refs.is_empty() {
+        return with_name
+    }
+    Edit.rename_monitor_references(with_name, old_refs.view_of(), next_ref)?
 }
 
 priv fn Edit.apply_display_split(

@@ -404,6 +404,7 @@ extern "C" {
 #define SM_SETTINGS_RULE_PIN             2u
 #define SM_SETTINGS_RULE_TILE            3u
 #define SM_SETTINGS_RULE_IGNORE          4u
+#define SM_SETTINGS_RULE_ROUTE_MONITOR   5u
 
 #define SM_SETTINGS_DEFAULT_FLOAT        0u
 #define SM_SETTINGS_DEFAULT_TILE         1u
@@ -451,6 +452,7 @@ extern "C" {
 /* `SM_WIRE_SETTINGS` count caps. */
 #define SM_SETTINGS_MAX_ACTIVE_WS        64u
 #define SM_SETTINGS_MAX_DISPLAYS         16u
+#define SM_SETTINGS_MAX_DISPLAY_APPS     32u
 #define SM_SETTINGS_MAX_WORKSPACES       64u
 #define SM_SETTINGS_MAX_LAUNCHES         32u
 #define SM_SETTINGS_MAX_RULES            512u
@@ -505,6 +507,8 @@ extern "C" {
 #define SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY 42u /* u8 option_key (0=Both,1=Left,2=Right) */
 #define SM_SETTINGS_CMD_SET_DISPLAY_SPLIT       43u /* str selector, u8 on (0/1), [u8 axis, u8 main_slice, u8 count, u8 weights[count]] */
 #define SM_SETTINGS_CMD_SET_DISPLAY_LAYOUT      44u /* str selector, u8 mode (0=Default,1=Dwindle,2=Columns) */
+#define SM_SETTINGS_CMD_SET_DISPLAY_NAME        45u /* str selector, opt_str name (None=clear) */
+#define SM_SETTINGS_CMD_TOGGLE_DISPLAY_APP      46u /* str selector, opt_str bundle_id (None=clear) */
 
 /* `SM_WIRE_ONBOARDING` conflict kinds and live-only sound cues. */
 #define SM_ONBOARDING_CONFLICT_STAGE_MANAGER   0u

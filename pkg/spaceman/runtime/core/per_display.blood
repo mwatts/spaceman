@@ -340,6 +340,34 @@ priv fn resolve_move_workspace(
     resolve_switch_workspace(mut runtime, workspace, outputs)
 }
 
+priv fn resolve_monitor_route_workspace(
+    runtime: WorkspaceRuntime,
+    monitor: spaceman.DisplaySelector,
+    workspace: Option<spaceman.WorkspaceId>,
+    visible: [ResolvedWorkspace],
+    outputs: DisplayOutputs,
+) -> Option<spaceman.WorkspaceId> {
+    let .Some(display) = outputs.resolve_exact(monitor) else {
+        return .None
+    }
+    if workspace is .Some(ws) {
+        return .Some(workspace_for_display(runtime, ws, display.id, outputs))
+    }
+    for resolved in visible {
+        if resolved.display_id == display.id || resolved.output == display.frame {
+            return .Some(resolved.workspace)
+        }
+    }
+    for ws in spaceman.WorkspaceId.all_slots() {
+        if runtime.workspaces.is_enabled(ws)
+            && output_for(runtime.workspaces, ws, outputs) == display.frame
+        {
+            return .Some(ws)
+        }
+    }
+    .None
+}
+
 priv fn resolve_route_workspace(
     mut runtime: WorkspaceRuntime,
     target: spaceman.WorkspaceId,

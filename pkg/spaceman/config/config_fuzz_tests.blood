@@ -419,6 +419,18 @@ priv fn ConfigFuzz.check_postcondition(
             let expected = spaceman.DisplaySelector.parse(selector.to_str())
             after.display_split_for(expected) == split
         }
+        .SetDisplayName { selector, name } => {
+            let expected = spaceman.DisplaySelector.parse(selector.to_str())
+            let expected_name: Option<str> = match name {
+                .Some(raw) => {
+                    let trimmed = spaceman.trimmed_unicode(raw)
+                    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+                }
+                .None => .None
+            }
+            after.display_name_for(expected) == expected_name
+        }
+        .ToggleDisplayApp { .. } => true
         .SetUpdateChannel { channel } => match channel {
             .Some(value) => after.update_channel() == value && after.update_channel_explicit()
             .None => after.update_channel() == .Stable && !after.update_channel_explicit()
@@ -651,6 +663,7 @@ priv fn ConfigFuzz.action_patch(action: spaceman.RuleAction) -> spaceman.Disposi
         .Tile => .Tiled
         .Ignore => .Ignored
         .Route { workspace } => .Route(workspace)
+        .RouteMonitor => .Managed
     }
     spaceman.DispositionPatch.from_disposition(disposition)
 }

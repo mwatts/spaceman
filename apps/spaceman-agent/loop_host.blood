@@ -705,13 +705,14 @@ priv fn ensure_config_file_exists(
 
 priv fn rule_action_to_hud_place(
     action: spaceman.RuleAction,
-) -> spaceman.macos.Hud.Place {
+) -> Option<spaceman.macos.Hud.Place> {
     match action {
-        .Route { workspace } => .Workspace { workspace }
-        .Float => .Float
-        .Pin => .Pin
-        .Tile => .Tile
-        .Ignore => .Ignore
+        .Route { workspace } => .Some(.Workspace { workspace })
+        .RouteMonitor => .None
+        .Float => .Some(.Float)
+        .Pin => .Some(.Pin)
+        .Tile => .Some(.Tile)
+        .Ignore => .Some(.Ignore)
     }
 }
 
@@ -735,7 +736,7 @@ priv fn read_app_place_at(
         return .None
     }
     match spaceman.config.read_app_wide_rule(source, bundle_id) {
-        .Some(action) => .Some(rule_action_to_hud_place(action))
+        .Some(action) => rule_action_to_hud_place(action)
         .None => .None
     }
 }
@@ -1388,8 +1389,9 @@ priv fn drain_host_probes(
             if config_slot.take() is .Some(next_config) {
                 let splits_changed = s.config.display_splits() != next_config.display_splits()
                 let layouts_changed = s.config.display_layouts() != next_config.display_layouts()
+                let names_changed = s.config.display_names() != next_config.display_names()
                 s.config = move next_config
-                if splits_changed || layouts_changed {
+                if splits_changed || layouts_changed || names_changed {
                     s.sticky_dirty = true
                     s.settings.displays_dirty = true
                 }

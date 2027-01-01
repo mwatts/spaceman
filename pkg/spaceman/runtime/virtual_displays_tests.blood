@@ -264,3 +264,159 @@ dim_inactive_displays = true
         }
     }
 }
+
+test "virtual_display: custom names apply and resolve via DisplayOutputs" {
+    let config = test_parse_config("""
+version = 1
+
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+
+[settings.displays."UW-UUID#1"]
+name = "Chat"
+
+[settings.displays."UW-UUID#2"]
+name = "Code"
+
+[settings.displays."UW-UUID#3"]
+name = "Reference"
+""")
+    let expanded = virtual_ultrawide_raw().apply_virtual_splits(config)
+    let displays = expanded.displays()
+    assert displays.len() == 3
+    assert displays[0].name == "Chat"
+    assert displays[1].name == "Code"
+    assert displays[2].name == "Reference"
+    assert expanded.label(displays[0]) == "Chat"
+    assert expanded.label(displays[1]) == "Code"
+    assert expanded.label(displays[2]) == "Reference"
+    assert displays[0].physical_name == .Some("Dell U4025QW")
+    assert expanded.resolve_exact(.Preferred("Chat")) == .Some(displays[0])
+    assert expanded.resolve_exact(.Preferred("Code")) == .Some(displays[1])
+    assert expanded.resolve_exact(.Preferred("Reference")) == .Some(displays[2])
+}
+
+test "virtual_display: apps route directly to named virtual monitors and skip when disconnected" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let config = test_parse_config("""
+version = 1
+
+[settings]
+per_display_workspaces = true
+
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+
+[settings.displays."UW-UUID#1"]
+name = "Chat"
+
+[settings.displays."UW-UUID#2"]
+name = "Code"
+
+[settings.displays."UW-UUID#3"]
+name = "Reference"
+
+[[rules]]
+bundle_id = "com.example.Slack"
+action = "route"
+monitor = "Chat"
+
+[[rules]]
+bundle_id = "com.example.Docs"
+action = "route"
+monitor = "Reference"
+
+[[rules]]
+bundle_id = "com.example.Offline"
+action = "route"
+monitor = "Unplugged Monitor"
+""")
+        let outputs = virtual_ultrawide_raw().apply_virtual_splits(config)
+        let chat_frame = outputs.displays()[0].frame
+        let code_frame = outputs.displays()[1].frame
+        let ref_frame = outputs.displays()[2].frame
+
+        // All three apps initially open inside the center ("Code") virtual display.
+        let slack_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 10, launched_at: 0 }
+            window_id: 101
+        }
+        let docs_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 20, launched_at: 0 }
+            window_id: 102
+        }
+        let offline_win = spaceman.PhysicalWindowId {
+            app: spaceman.AppInstanceId { pid: 30, launched_at: 0 }
+            window_id: 103
+        }
+        let spawn = test_rect(code_frame.x + 100, code_frame.y + 100, 600, 500)
+        fake_update_state { mut s =>
+            s.frames.insert(slack_win, spawn)
+            s.frames.insert(docs_win, spawn)
+            s.frames.insert(offline_win, spawn)
+            s.focused = .Some(slack_win)
+            s.observation = .Some(spaceman.NativeObservation {
+                cycle: 1
+                applications: [
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: slack_win.app
+                            bundle_id: "com.example.Slack"
+                        }
+                        focused: .Some(slack_win)
+                        windows: [spaceman.ObservedWindow {
+                            id: slack_win
+                            frame: spawn
+                            resizable: true
+                            title: .None
+                            document: .None
+                        }]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: docs_win.app
+                            bundle_id: "com.example.Docs"
+                        }
+                        focused: .None
+                        windows: [spaceman.ObservedWindow {
+                            id: docs_win
+                            frame: spawn
+                            resizable: true
+                            title: .None
+                            document: .None
+                        }]
+                    },
+                    .Complete {
+                        app: spaceman.ObservedApplication {
+                            id: offline_win.app
+                            bundle_id: "com.example.Offline"
+                        }
+                        focused: .None
+                        windows: [spaceman.ObservedWindow {
+                            id: offline_win
+                            frame: spawn
+                            resizable: true
+                            title: .None
+                            document: .None
+                        }]
+                    },
+                ]
+            })
+        }
+
+        let runtime = test_runtime_with_config(config)
+        let .Ok(status) = test_run_action(mut runtime, .Retile, outputs.clone()) else {
+            assert false
+            return
+        }
+        assert status.failed == 0
+        // Slack routed onto "Chat" (left virtual slice), Docs routed onto "Reference" (right slice),
+        // and Offline stayed on "Code" (center slice) because its target monitor is disconnected.
+        assert chat_frame.contains_center(test_frame_of(slack_win))
+        assert ref_frame.contains_center(test_frame_of(docs_win))
+        assert code_frame.contains_center(test_frame_of(offline_win))
+    }
+}

@@ -294,7 +294,7 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
         rule.bundleId = sm_read_opt_nsstring_ok(&r, &ok);
         rule.exactTitle = sm_read_opt_nsstring_ok(&r, &ok);
         rule.titleContains = sm_read_opt_nsstring_ok(&r, &ok);
-        rule.action = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_RULE_IGNORE);
+        rule.action = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_RULE_ROUTE_MONITOR);
         rule.workspace = sm_read_u8_ok(&r, &ok);
         if (rule.action == SM_SETTINGS_RULE_ROUTE) {
             if (rule.workspace < 1u || rule.workspace > SM_WORKSPACE_MAX) {
@@ -304,6 +304,7 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
             ok = false;
         }
         rule.everyWindow = sm_settings_read_bool(&r, &ok);
+        rule.monitor = sm_read_opt_nsstring_ok(&r, &ok);
         [rules addObject:rule];
     }
     m.rules = rules;
@@ -361,12 +362,19 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
         SmSettingsPhysicalDisplay *p = [[SmSettingsPhysicalDisplay alloc] init];
         p.displayId = sm_read_nsstring_ok(&r, &ok);
         p.name = sm_read_nsstring_ok(&r, &ok);
+        p.customName = sm_read_opt_nsstring_ok(&r, &ok);
         p.width = sm_read_i32_ok(&r, &ok);
         p.height = sm_read_i32_ok(&r, &ok);
         p.isMain = sm_settings_read_bool(&r, &ok);
         p.isBuiltin = sm_settings_read_bool(&r, &ok);
         p.layoutOverride = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_DISPLAY_LAYOUT_COLUMNS);
         p.effectiveLayout = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_LAYOUT_COLUMNS);
+        uint16_t physAppCount = sm_settings_read_count(&r, &ok, (uint16_t)SM_SETTINGS_MAX_DISPLAY_APPS);
+        NSMutableArray<NSString *> *physApps = [[NSMutableArray alloc] initWithCapacity:physAppCount];
+        for (uint16_t a = 0; ok && a < physAppCount; a++) {
+            [physApps addObject:sm_read_nsstring_ok(&r, &ok)];
+        }
+        p.routedApps = physApps;
         p.hasSplit = sm_settings_read_bool(&r, &ok);
         if (ok && p.hasSplit) {
             p.splitAxis = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_SPLIT_VERTICAL);
@@ -385,6 +393,14 @@ static SmSettingsModel *sm_settings_decode(const uint8_t *payload, size_t len) {
                 }
                 s.layoutOverride = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_DISPLAY_LAYOUT_COLUMNS);
                 s.effectiveLayout = sm_settings_read_max(&r, &ok, (uint8_t)SM_SETTINGS_LAYOUT_COLUMNS);
+                s.customName = sm_read_opt_nsstring_ok(&r, &ok);
+                s.displayName = sm_read_nsstring_ok(&r, &ok);
+                uint16_t sliceAppCount = sm_settings_read_count(&r, &ok, (uint16_t)SM_SETTINGS_MAX_DISPLAY_APPS);
+                NSMutableArray<NSString *> *sliceApps = [[NSMutableArray alloc] initWithCapacity:sliceAppCount];
+                for (uint16_t a = 0; ok && a < sliceAppCount; a++) {
+                    [sliceApps addObject:sm_read_nsstring_ok(&r, &ok)];
+                }
+                s.routedApps = sliceApps;
                 [slices addObject:s];
             }
             p.slices = slices;
@@ -716,6 +732,10 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
 @property(nonatomic, copy) NSString *bundleId;
 @property(nonatomic, assign) uint8_t addAction;
 @property(nonatomic, assign) uint8_t addWorkspace;
+@property(nonatomic, copy) NSString *renameSelector;
+@property(nonatomic, copy) NSString *renameSubtitle;
+@property(nonatomic, copy) NSString *renameDefaultName;
+@property(nonatomic, copy) NSString *renameError;
 @property(nonatomic, assign) BOOL duplicate;
 @property(nonatomic, strong) NSTrackingArea *trackingArea;
 /* Restyles the field and its live field editor (text, caret, placeholder) from `root.pal`. */
@@ -735,7 +755,7 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
 
 - (NSRect)cardRect {
     NSSize size = self.bounds.size;
-    if (self.kind == SmSettingsModalFilter) {
+    if (self.kind == SmSettingsModalFilter || self.kind == SmSettingsModalRename) {
         CGFloat w = fmin(440.0, size.width - 120.0);
         CGFloat h = 180.0;
         CGFloat y = fmax(96.0, floor((size.height - h) / 2.0 - 40.0));
@@ -769,6 +789,9 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
 }
 
 - (NSString *)primaryLabel {
+    if (self.kind == SmSettingsModalRename) {
+        return [self trimmedText].length == 0 ? @"Reset" : @"Save";
+    }
     return [self isAdding] ? @"Add" : @"Save";
 }
 
@@ -800,7 +823,43 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
     return [[self trimmedText] lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > SM_DS_FILTER_MAX_BYTES;
 }
 
+- (NSString *)validateRenameText:(NSString *)trimmed {
+    if (trimmed.length == 0) {
+        return nil;
+    }
+    if (trimmed.length > 64) {
+        return @"Display names must be 64 characters or fewer";
+    }
+    if ([trimmed rangeOfString:@"#"].location != NSNotFound) {
+        return @"Display names cannot contain #";
+    }
+    NSString *lower = trimmed.lowercaseString;
+    if ([lower isEqualToString:@"main"] || [lower isEqualToString:@"secondary"]) {
+        return @"“main” and “secondary” are reserved display roles";
+    }
+    for (SmSettingsPhysicalDisplay *p in self.root.model.physicalDisplays) {
+        if (p.customName.length > 0
+            && ![p.displayId isEqualToString:self.renameSelector]
+            && [p.customName caseInsensitiveCompare:trimmed] == NSOrderedSame) {
+            return @"Another display already uses this name";
+        }
+        for (NSUInteger j = 0; j < p.slices.count; j++) {
+            NSString *sliceSel = [NSString stringWithFormat:@"%@#%lu", p.displayId, (unsigned long)(j + 1)];
+            SmSettingsPhysicalSlice *s = p.slices[j];
+            if (s.customName.length > 0
+                && ![sliceSel isEqualToString:self.renameSelector]
+                && [s.customName caseInsensitiveCompare:trimmed] == NSOrderedSame) {
+                return @"Another virtual display already uses this name";
+            }
+        }
+    }
+    return nil;
+}
+
 - (BOOL)canSubmit {
+    if (self.kind == SmSettingsModalRename) {
+        return self.renameSelector.length > 0 && self.renameError.length == 0;
+    }
     if (self.duplicate || [self tooLong] || [self targetBundle].length == 0) {
         return NO;
     }
@@ -847,7 +906,11 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
         tv.textColor = ink;
         tv.insertionPointColor = sm_draw_nscolor(pal.accent);
     }
-    NSString *placeholder = self.kind == SmSettingsModalSearch ? @"Search settings" : @"Text in the window title";
+    NSString *placeholder = self.kind == SmSettingsModalSearch
+        ? @"Search settings"
+        : (self.kind == SmSettingsModalRename
+            ? (self.renameDefaultName.length > 0 ? self.renameDefaultName : @"Custom display name")
+            : @"Text in the window title");
     NSFont *font = self.field.font;
     if (font == nil) {
         font = [NSFont systemFontOfSize:(self.kind == SmSettingsModalSearch ? 15.0 : 13.0)];
@@ -877,6 +940,11 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
 }
 
 - (void)refilter {
+    if (self.kind == SmSettingsModalRename) {
+        self.renameError = [self validateRenameText:[self trimmedText]];
+        [self setNeedsDisplay:YES];
+        return;
+    }
     if (self.kind != SmSettingsModalSearch) {
         self.duplicate = sm_settings_rules_duplicate(self.root.model, self.rule, [self targetBundle], [self currentText]);
         [self setNeedsDisplay:YES];
@@ -947,6 +1015,19 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
         return;
     }
     SmSettingsRootView *root = self.root;
+    if (self.kind == SmSettingsModalRename) {
+        NSString *trimmed = [self trimmedText];
+        SmBuf b;
+        sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_DISPLAY_NAME);
+        sm_settings_buf_put_nsstring(&b, self.renameSelector);
+        sm_settings_buf_put_opt_nsstring(&b, trimmed.length > 0 ? trimmed : nil);
+        if (!sm_settings_buf_send(&b)) {
+            NSBeep();
+            return;
+        }
+        [root closeModal];
+        return;
+    }
     BOOL queued = [self isAdding]
         ? sm_settings_rules_add_filtered(self.bundleId, [self currentText], self.addAction, self.addWorkspace)
         : sm_settings_rules_commit_filter(root.model, self.rule, [self currentText]);
@@ -1063,9 +1144,60 @@ static NSArray<SmSearchItem *> *sm_search_filter(SmSettingsModel *m, NSString *q
     sm_settings_draw_modal_chrome(ctx, self.bounds, card, pal, scale);
     if (self.kind == SmSettingsModalSearch) {
         [self drawSearch:ctx card:card pal:pal];
+    } else if (self.kind == SmSettingsModalRename) {
+        [self drawRename:ctx card:card pal:pal scale:scale];
     } else {
         [self drawFilter:ctx card:card pal:pal scale:scale];
     }
+}
+
+- (void)drawRename:(CGContextRef)ctx card:(NSRect)card pal:(SmSettingsPalette)pal scale:(CGFloat)scale {
+    NSRect icon = NSMakeRect(card.origin.x + 16.0, card.origin.y + 18.0, 28.0, 28.0);
+    sm_settings_fill_round(ctx, icon, 7.0, sm_settings_alpha(pal.accent, pal.is_light ? 0.14 : 0.24));
+    sm_settings_symbol(ctx, @"rectangle.on.rectangle", NSInsetRect(icon, 5.0, 5.0), 13.0, NSFontWeightMedium, pal.accent_ink);
+    CGFloat tx = NSMaxX(icon) + 10.0;
+    CGFloat tw = NSMaxX(card) - 16.0 - tx;
+    sm_settings_text_line(@"Rename virtual display", sm_settings_font(14.0, NSFontWeightSemibold), pal.label_primary,
+        tx, NSMidY(icon) - 8.5, tw, SmSettingsAlignLeft);
+    NSString *sub = self.renameSubtitle.length > 0 ? self.renameSubtitle : @"Used in menus, HUD, and app rules";
+    sm_settings_text_line(sub, sm_settings_font(11.5, NSFontWeightRegular), pal.label_secondary,
+        tx, NSMidY(icon) + 9.0, tw, SmSettingsAlignLeft);
+    NSRect well = [self fieldWell];
+    BOOL focused = self.field == nil
+        || (self.field.currentEditor != nil && self.window.firstResponder == self.field.currentEditor);
+    sm_settings_fill_round(ctx, well, SM_DS_R_CONTROL, pal.field_bg);
+    if (focused) {
+        sm_settings_focus_ring(ctx, well, SM_DS_R_CONTROL, pal);
+    } else {
+        sm_settings_rim(ctx, well, SM_DS_R_CONTROL, pal.well_rim_top,
+            pal.is_light ? pal.well_rim_top : pal.well_rim_bottom);
+    }
+    NSRect note = NSMakeRect(card.origin.x + 16.0, NSMaxY(well) + 8.0, card.size.width - 32.0, 16.0);
+    NSFont *noteFont = sm_settings_font(11.5, NSFontWeightRegular);
+    if (self.renameError.length > 0) {
+        sm_settings_text(self.renameError, noteFont, pal.danger, note, SmSettingsAlignLeft);
+    } else {
+        sm_settings_text(@"Leave empty to restore the default name. App rules update automatically.",
+            noteFont, pal.label_tertiary, note, SmSettingsAlignLeft);
+    }
+    BOOL enabled = [self canSubmit];
+    SmSettingsInteract primaryFx = [self.hoverKey isEqualToString:@"primary"] && !self.previewMode
+        ? SmSettingsInteractHover : SmSettingsInteractIdle;
+    SmSettingsInteract cancelFx = [self.hoverKey isEqualToString:@"cancel"] && !self.previewMode
+        ? SmSettingsInteractHover : SmSettingsInteractIdle;
+    sm_settings_draw_button(ctx, [self cancelRect], @"", @"Cancel", SmSettingsButtonStandard, cancelFx, pal, scale);
+    NSRect primary = [self primaryRect];
+    CGContextSaveGState(ctx);
+    if (!enabled) {
+        CGContextSetAlpha(ctx, 0.45);
+        CGContextBeginTransparencyLayerWithRect(ctx, NSRectToCGRect(NSInsetRect(primary, -4.0, -4.0)), NULL);
+    }
+    sm_settings_draw_button(ctx, primary, @"", [self primaryLabel], SmSettingsButtonAccent,
+        enabled ? primaryFx : SmSettingsInteractIdle, pal, scale);
+    if (!enabled) {
+        CGContextEndTransparencyLayer(ctx);
+    }
+    CGContextRestoreGState(ctx);
 }
 
 - (void)drawSearch:(CGContextRef)ctx card:(NSRect)card pal:(SmSettingsPalette)pal {
@@ -1758,7 +1890,7 @@ static SmSettingsRule *sm_settings_live_rule(SmSettingsModel *model, SmSettingsR
                 [modal refilter];
             }
         }
-    } else if (self.modalKind == SmSettingsModalSearch) {
+    } else if (self.modalKind == SmSettingsModalSearch || self.modalKind == SmSettingsModalRename) {
         [(SmSettingsModalView *)self.modalView refilter];
     }
 
@@ -1973,6 +2105,25 @@ static SmSettingsRule *sm_settings_live_rule(SmSettingsModel *model, SmSettingsR
     modal.addAction = action;
     modal.addWorkspace = action == SM_SETTINGS_RULE_ROUTE ? workspace : 0u;
     modal.query = @"";
+    modal.hoverRow = -1;
+    [self presentModal:modal];
+}
+
+- (void)openRenameDisplay:(NSString *)selector
+                 subtitle:(NSString *)subtitle
+              currentName:(NSString *)currentName
+              defaultName:(NSString *)defaultName {
+    if (selector.length == 0) {
+        return;
+    }
+    SmSettingsModalView *modal = [[SmSettingsModalView alloc] initWithFrame:self.bounds];
+    modal.root = self;
+    modal.kind = SmSettingsModalRename;
+    modal.previewMode = self.previewMode;
+    modal.renameSelector = selector;
+    modal.renameSubtitle = subtitle;
+    modal.renameDefaultName = defaultName;
+    modal.query = currentName != nil ? currentName : @"";
     modal.hoverRow = -1;
     [self presentModal:modal];
 }

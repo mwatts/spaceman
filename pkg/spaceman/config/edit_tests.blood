@@ -1077,3 +1077,62 @@ test "display split and layout edits preserve comments and prune empty tables" {
     assert !cleared_split.source.contains("splits")
     assert !cleared_split.source.contains("split_main")
 }
+
+test "display name edit cascades renames into rules and workspaces and toggles display apps" {
+    let source = """
+version = 1
+
+# Keep user comment.
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+
+[[workspaces]]
+workspace = 3
+monitor = "UW-UUID#1"
+"""
+    let slice1: spaceman.DisplaySelector = .Preferred("UW-UUID#1")
+
+    // Associate Safari with UW-UUID#1 before naming it.
+    let with_app = apply_edit(source, .ToggleDisplayApp {
+        selector: slice1.clone()
+        bundle_id: .Some("com.apple.Safari")
+    })?
+    assert with_app.changed
+    assert with_app.config.app_monitor_rules() == [("com.apple.Safari", slice1.clone())]
+
+    // Name UW-UUID#1 -> "Chat": both rule and workspace monitor update to "Chat".
+    let named = apply_edit(with_app.source, .SetDisplayName {
+        selector: slice1.clone()
+        name: .Some("Chat")
+    })?
+    assert named.changed
+    assert named.source.contains("# Keep user comment.")
+    assert named.config.display_name_for(slice1) == .Some("Chat")
+    assert named.config.app_monitor_rules() == [("com.apple.Safari", .Preferred("Chat"))]
+    assert named.config.workspace_monitor(spaceman.WorkspaceId.three()) == .Preferred("Chat")
+
+    // Rename "Chat" -> "Comms": references follow automatically.
+    let renamed = apply_edit(named.source, .SetDisplayName {
+        selector: slice1.clone()
+        name: .Some("Comms")
+    })?
+    assert renamed.config.display_name_for(slice1) == .Some("Comms")
+    assert renamed.config.app_monitor_rules() == [("com.apple.Safari", .Preferred("Comms"))]
+    assert renamed.config.workspace_monitor(spaceman.WorkspaceId.three()) == .Preferred("Comms")
+
+    // Toggle Safari again on slice1 -> removes the app association.
+    let removed_app = apply_edit(renamed.source, .ToggleDisplayApp {
+        selector: slice1.clone()
+        bundle_id: .Some("com.apple.Safari")
+    })?
+    assert removed_app.config.app_monitor_rules().is_empty()
+
+    // Clear name -> workspace monitor falls back to "UW-UUID#1" and empty display table prunes.
+    let cleared = apply_edit(removed_app.source, .SetDisplayName {
+        selector: slice1.clone()
+        name: .None
+    })?
+    assert cleared.config.display_name_for(slice1) == .None
+    assert cleared.config.workspace_monitor(spaceman.WorkspaceId.three()) == slice1
+}

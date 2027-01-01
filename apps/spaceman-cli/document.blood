@@ -150,6 +150,7 @@ pub fn GapsDocument.write_json(gaps: GapsDocument, mut w: std.json.Writer) {
 /// Sparse `[settings.displays.<selector>]` table preserved by CLI edits.
 @derive(Eq, Show)
 pub struct DisplayDocument {
+    pub name: Option<str> = .None
     pub layout: Option<spaceman.LayoutMode> = .None
     pub splits: Option<Vec<i64>> = .None
     pub split_axis: Option<spaceman.Axis> = .None
@@ -166,7 +167,8 @@ impl std.Default for DisplayDocument {
 }
 
 pub fn DisplayDocument.is_empty(display: DisplayDocument) -> bool {
-    display.layout.is_none()
+    display.name.is_none()
+        && display.layout.is_none()
         && display.splits.is_none()
         && display.split_axis.is_none()
         && display.split_main.is_none()
@@ -174,7 +176,8 @@ pub fn DisplayDocument.is_empty(display: DisplayDocument) -> bool {
 }
 
 pub fn DisplayDocument.has_direct_fields(display: DisplayDocument) -> bool {
-    display.layout.is_some()
+    display.name.is_some()
+        || display.layout.is_some()
         || display.splits.is_some()
         || display.split_axis.is_some()
         || display.split_main.is_some()
@@ -182,6 +185,9 @@ pub fn DisplayDocument.has_direct_fields(display: DisplayDocument) -> bool {
 
 pub fn DisplayDocument.write_json(display: DisplayDocument, mut w: std.json.Writer) {
     w.object { w =>
+        if display.name is .Some(name) {
+            w.field_str("name", name)
+        }
         if display.layout is .Some(layout) {
             w.field_str("layout", layout.to_str())
         }
@@ -455,6 +461,7 @@ pub struct RuleDocument {
     pub title_contains: Option<str> = .None
     pub action: str
     pub workspace: Option<spaceman.WorkspaceId> = .None
+    pub monitor: Option<str> = .None
     /// Which of the app's new windows a route takes, as the file writes it.
     pub windows: Option<spaceman.RouteWindows> = .None
 }
@@ -475,6 +482,9 @@ pub fn RuleDocument.write_json(rule: RuleDocument, mut w: std.json.Writer) {
         if rule.workspace is .Some(workspace) {
             w.key("workspace")
             workspace.write_json(mut w)
+        }
+        if rule.monitor is .Some(monitor) {
+            w.field_str("monitor", monitor)
         }
         if rule.windows is .Some(windows) {
             w.field_str("windows", windows.to_str())
@@ -599,6 +609,7 @@ pub struct RuleView {
     pub title_contains: Option<str>
     pub action: str
     pub workspace: Option<spaceman.WorkspaceId>
+    pub monitor: Option<str> = .None
     pub windows: Option<spaceman.RouteWindows>
 }
 
@@ -611,6 +622,7 @@ pub fn RuleView.from_document(index: u64, rule: RuleDocument) -> RuleView {
         title_contains: rule.title_contains.clone()
         action: rule.action.clone()
         workspace: rule.workspace
+        monitor: rule.monitor.clone()
         windows: rule.windows
     }
 }
@@ -632,6 +644,9 @@ pub fn RuleView.write_json(rule: RuleView, mut w: std.json.Writer) {
         if rule.workspace is .Some(workspace) {
             w.key("workspace")
             workspace.write_json(mut w)
+        }
+        if rule.monitor is .Some(monitor) {
+            w.field_str("monitor", monitor)
         }
         if rule.windows is .Some(windows) {
             w.field_str("windows", windows.to_str())
@@ -1013,9 +1028,17 @@ pub fn format_rule_summary(rule: RuleDocument) -> str {
         matchers.push("title_contains=$quoted")
     }
     let target = if rule.action == "route" {
-        match rule.workspace {
-            .Some(workspace) => "workspace $workspace"
-            .None => rule.action.clone()
+        match (rule.workspace, rule.monitor) {
+            (.Some(workspace), .Some(monitor)) => {
+                let quoted = spaceman.format_debug_str(monitor)
+                "workspace $workspace on monitor $quoted"
+            }
+            (.Some(workspace), .None) => "workspace $workspace"
+            (.None, .Some(monitor)) => {
+                let quoted = spaceman.format_debug_str(monitor)
+                "monitor $quoted"
+            }
+            (.None, .None) => rule.action.clone()
         }
     } else {
         rule.action.clone()
@@ -1183,7 +1206,9 @@ priv fn decode_document_displays(
         let display = DisplayDocument {}
         for field in fields {
             let key = field.key
-            if key == "gaps" {
+            if key == "name" {
+                display.name = .Some(decode_document_str(field.value, "settings.displays.$selector.name")?)
+            } else if key == "gaps" {
                 display.gaps = GapsDocument.from_toml(field.value, "settings.displays.$selector.gaps")?
             } else if key == "layout" {
                 display.layout = .Some(decode_document_choice(
@@ -1328,6 +1353,7 @@ priv fn RuleDocument.from_toml(value: toml.Value) -> RuleDocument fails { Error 
     let title_contains: Option<str> = .None
     let action: Option<str> = .None
     let workspace: Option<spaceman.WorkspaceId> = .None
+    let monitor: Option<str> = .None
     let windows: Option<spaceman.RouteWindows> = .None
     for entry in entries {
         let key = entry.key
@@ -1341,6 +1367,8 @@ priv fn RuleDocument.from_toml(value: toml.Value) -> RuleDocument fails { Error 
             action = .Some(decode_document_str(entry.value, "rules.action")?)
         } else if key == "workspace" {
             workspace = .Some(decode_document_workspace_id(entry.value, "rules.workspace")?)
+        } else if key == "monitor" {
+            monitor = .Some(decode_document_str(entry.value, "rules.monitor")?)
         } else if key == "windows" {
             windows = .Some(decode_document_choice(
                 entry.value, "rules.windows", "`first` or `all`", { text => spaceman.RouteWindows.parse(text) },
@@ -1358,6 +1386,7 @@ priv fn RuleDocument.from_toml(value: toml.Value) -> RuleDocument fails { Error 
         title_contains
         action: action_text
         workspace
+        monitor
         windows
     }
 }
@@ -1768,6 +1797,7 @@ priv fn append_display_settings_toml(mut out: str, displays: std.BTreeMap<str, D
         let display = entry.1
         if display.has_direct_fields() {
             out.push("\n[settings.displays.$key]\n")
+            append_toml_str_option(mut out, "name", display.name)
             if display.layout is .Some(layout) {
                 append_toml_str_line(mut out, "layout", layout.to_str())
             }
@@ -1830,6 +1860,7 @@ priv fn append_rules_toml(mut out: str, rules: [RuleDocument]) {
             let literal = spaceman.config.format_workspace_literal(workspace)
             out.push("workspace = $literal\n")
         }
+        append_toml_str_option(mut out, "monitor", rule.monitor)
         if rule.windows is .Some(windows) {
             append_toml_str_line(mut out, "windows", windows.to_str())
         }

@@ -24,6 +24,7 @@ pub enum HudMode {
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum RuleAction {
     Route { workspace: WorkspaceId }
+    RouteMonitor
     Float
     Pin
     Tile

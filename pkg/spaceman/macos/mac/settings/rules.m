@@ -678,8 +678,11 @@ static void sm_build_floating_card(SmSettingsPaneView *v) {
     NSMutableArray<SmSettingsRule *> *chips = [[NSMutableArray alloc] init];
     for (SmSettingsRule *rule in m.rules) {
         /* Tiling is the default, so tile rules stay off the map; an app-wide Tile override
-         * for a default-float app shows in the Floating by default card below. */
-        if (rule.action == SM_SETTINGS_RULE_ROUTE || rule.action == SM_SETTINGS_RULE_TILE) {
+         * for a default-float app shows in the Floating by default card below. Monitor-routed
+         * rules show in the Display routes card. */
+        if (rule.action == SM_SETTINGS_RULE_ROUTE
+            || rule.action == SM_SETTINGS_RULE_ROUTE_MONITOR
+            || rule.action == SM_SETTINGS_RULE_TILE) {
             continue;
         }
         [chips addObject:rule];
@@ -862,8 +865,60 @@ static void sm_build_default_floats(SmSettingsPaneView *v) {
     sm_b_end_card(v);
 }
 
+static void sm_build_display_routes_card(SmSettingsPaneView *v) {
+    SmSettingsModel *m = v.model;
+    NSMutableArray<SmSettingsRule *> *routed = [[NSMutableArray alloc] init];
+    for (SmSettingsRule *rule in m.rules) {
+        if (rule.monitor.length > 0 || rule.action == SM_SETTINGS_RULE_ROUTE_MONITOR) {
+            [routed addObject:rule];
+        }
+    }
+    if (routed.count == 0) {
+        return;
+    }
+    sm_b_begin_card(v, @"Routed to displays");
+    CGFloat removeW = fmax(sm_settings_button_w(@"", @"Remove"), 64.0);
+    for (SmSettingsRule *rule in routed) {
+        NSRect row = sm_b_row(v, SM_DS_DESC_ROW_H);
+        NSString *appName = sm_settings_rule_app_name(rule);
+        NSString *target = rule.monitor.length > 0 ? rule.monitor : @"Display";
+        NSString *sub = (rule.action == SM_SETTINGS_RULE_ROUTE && rule.workspace > 0)
+            ? [NSString stringWithFormat:@"Opens on “%@” · Workspace %u", target, (unsigned)rule.workspace]
+            : [NSString stringWithFormat:@"Opens on display “%@”", target];
+        NSString *bundle = rule.bundleId;
+        CGFloat textX = row.origin.x + SM_DS_ROW_PX + SM_DS_ROW_ICON_W;
+        CGFloat textW = fmax(NSMaxX(row) - SM_DS_ROW_PX - removeW - 12.0 - textX, 0.0);
+        CGFloat topY = row.origin.y + (row.size.height - SM_DS_TEXT_H) / 2.0;
+        [v addNode:row draw:^(SmSettingsPaneView *pv, CGContextRef ctx) {
+            SmSettingsPalette pal = pv.pal;
+            if (bundle.length > 0) {
+                sm_settings_draw_bundle_icon(ctx, bundle,
+                    NSMakeRect(row.origin.x + SM_DS_ROW_PX - 2.0, NSMidY(row) - 10.0, 20.0, 20.0), pal, 1.0);
+            } else {
+                sm_settings_symbol(ctx, @"display",
+                    NSMakeRect(row.origin.x + SM_DS_ROW_PX, NSMidY(row) - 8.0, 16.0, 16.0), 13.0,
+                    NSFontWeightMedium, pal.label_secondary);
+            }
+            sm_settings_text(appName, sm_settings_font(13.0, NSFontWeightMedium), pal.label_primary,
+                NSMakeRect(textX, topY, textW, SM_DS_TITLE_H), SmSettingsAlignLeft);
+            sm_settings_text(sub, sm_settings_font(12.0, NSFontWeightRegular), pal.label_secondary,
+                NSMakeRect(textX, topY + SM_DS_DETAIL_DY, textW, SM_DS_DETAIL_H), SmSettingsAlignLeft);
+        }];
+        NSString *removeKey = [NSString stringWithFormat:@"rules.monitor.%u.remove", rule.index];
+        SmSettingsModel *snapshot = m;
+        SmSettingsRule *entry = rule;
+        (void)sm_b_button(v, sm_b_trailing(row, removeW, SM_DS_BUTTON_H), removeKey, nil, @"Remove",
+            SmSettingsButtonQuiet, ^(SmSettingsPaneView *pv) {
+                SM_SETTINGS_UNUSED(pv);
+                (void)sm_emit_remove_rule(snapshot, entry);
+            });
+    }
+    sm_b_end_card(v);
+}
+
 void sm_settings_build_rules(SmSettingsPaneView *v) {
     sm_build_workspace_map(v);
+    sm_build_display_routes_card(v);
     sm_build_floating_card(v);
     sm_build_default_floats(v);
 }

@@ -238,17 +238,22 @@ typedef struct SmSettingsSliderRange {
 @property(nonatomic, assign) uint8_t weight;
 @property(nonatomic, assign) uint8_t layoutOverride;
 @property(nonatomic, assign) uint8_t effectiveLayout;
+@property(nonatomic, copy) NSString *customName;
+@property(nonatomic, copy) NSString *displayName;
+@property(nonatomic, copy) NSArray<NSString *> *routedApps;
 @end
 
 @interface SmSettingsPhysicalDisplay : NSObject
 @property(nonatomic, copy) NSString *displayId;
 @property(nonatomic, copy) NSString *name;
+@property(nonatomic, copy) NSString *customName;
 @property(nonatomic, assign) int32_t width;
 @property(nonatomic, assign) int32_t height;
 @property(nonatomic, assign) BOOL isMain;
 @property(nonatomic, assign) BOOL isBuiltin;
 @property(nonatomic, assign) uint8_t layoutOverride;
 @property(nonatomic, assign) uint8_t effectiveLayout;
+@property(nonatomic, copy) NSArray<NSString *> *routedApps;
 @property(nonatomic, assign) BOOL hasSplit;
 @property(nonatomic, assign) uint8_t splitAxis;
 @property(nonatomic, assign) uint8_t splitMain;
@@ -275,6 +280,7 @@ typedef struct SmSettingsSliderRange {
 @property(nonatomic, assign) uint8_t action;
 @property(nonatomic, assign) uint8_t workspace;
 @property(nonatomic, assign) BOOL everyWindow;
+@property(nonatomic, copy) NSString *monitor;
 @end
 
 @interface SmSettingsDefaultFloat : NSObject
@@ -734,6 +740,7 @@ typedef NS_ENUM(NSInteger, SmSettingsModalKind) {
     SmSettingsModalNone = 0,
     SmSettingsModalSearch = 1,
     SmSettingsModalFilter = 2,
+    SmSettingsModalRename = 3,
 };
 
 @interface SmSettingsRootView : NSView
@@ -752,6 +759,11 @@ typedef NS_ENUM(NSInteger, SmSettingsModalKind) {
 - (void)openFilterForRule:(SmSettingsRule *)rule;
 /* Adds a filtered rule for an already-ruled app (ADD_RULE with `action` / `workspace`). */
 - (void)openFilterToAddBundle:(NSString *)bundleId action:(uint8_t)action workspace:(uint8_t)workspace;
+/* Renames a virtual or physical display (`SET_DISPLAY_NAME`). */
+- (void)openRenameDisplay:(NSString *)selector
+                 subtitle:(NSString *)subtitle
+              currentName:(NSString *)currentName
+              defaultName:(NSString *)defaultName;
 - (void)closeModal;
 - (void)revealAnchor:(NSString *)slug;
 - (void)refreshPalette;

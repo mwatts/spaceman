@@ -607,14 +607,28 @@ priv fn FrozenAffinityPolicy.classify_window(
             return tab_affinity
         }
     }
+    let route_monitor = runtime.config.route_monitor(app.bundle_id, window)
     if floating || default_float {
         let routes_all = runtime.config.routes_every_window(app.bundle_id, window)
         let route_taken = !launch.force_route
             && (if default_float { ownership.owns_tiled } else { ownership.owns_window })
-        let routed: Option<spaceman.WorkspaceId> = match patch.home {
-            .Some(raw) => {
-                let target =
-                    resolve_route_workspace(mut runtime, raw, window.frame, visible, outputs)
+        let routed_candidate: Option<spaceman.WorkspaceId> = match route_monitor {
+            .Some(monitor_selector) => resolve_monitor_route_workspace(
+                runtime,
+                monitor_selector,
+                patch.home,
+                visible,
+                outputs,
+            )
+            .None => match patch.home {
+                .Some(raw) => .Some(
+                    resolve_route_workspace(mut runtime, raw, window.frame, visible, outputs),
+                )
+                .None => .None
+            }
+        }
+        let routed: Option<spaceman.WorkspaceId> = match routed_candidate {
+            .Some(target) => {
                 if on_managed_display
                     && (!route_taken || routes_all)
                     && runtime.scope.manages_selector(runtime.workspaces.assignment(target))
@@ -701,7 +715,7 @@ priv fn FrozenAffinityPolicy.classify_window(
         ownership.owns_tiled = true
         return .ExplicitRoute { workspace: target }
     }
-    if patch.home.is_some() && !launch.force_route {
+    if (patch.home.is_some() || route_monitor.is_some()) && !launch.force_route {
         if fullscreen_home(runtime, window_id) is .Some(home) {
             // A routed app's window back from native fullscreen goes to the workspace it left, as
             // an unrouted one does, even once the route no longer applies because its app has other
@@ -711,33 +725,54 @@ priv fn FrozenAffinityPolicy.classify_window(
             return .Inferred { workspace: home }
         }
     }
-    if patch.home is .Some(raw_target) {
-        let recalled_pool_ws: Option<spaceman.WorkspaceId> =
-            if runtime.config.per_display_workspaces() && raw_target.pool() == .Some(0) {
-                match recalled {
-                    .Some(placement) => {
-                        let ws = placement.workspace
-                        if ws.canonical() == raw_target
-                            && runtime.workspaces.is_enabled(ws)
-                            && runtime.scope.manages_selector(runtime.workspaces.assignment(ws))
-                        {
-                            .Some(ws)
+    let resolved_explicit_route: Option<(spaceman.WorkspaceId, spaceman.WorkspaceId)> =
+        match route_monitor {
+            .Some(monitor_selector) => match resolve_monitor_route_workspace(
+                runtime,
+                monitor_selector,
+                patch.home,
+                visible,
+                outputs,
+            ) {
+                .Some(target) => .Some((patch.home ?? target, target))
+                .None => .None
+            }
+            .None => match patch.home {
+                .Some(raw_target) => {
+                    let recalled_pool_ws: Option<spaceman.WorkspaceId> =
+                        if runtime.config.per_display_workspaces() && raw_target.pool() == .Some(0) {
+                            match recalled {
+                                .Some(placement) => {
+                                    let ws = placement.workspace
+                                    if ws.canonical() == raw_target
+                                        && runtime.workspaces.is_enabled(ws)
+                                        && runtime.scope.manages_selector(runtime.workspaces.assignment(ws))
+                                    {
+                                        .Some(ws)
+                                    } else {
+                                        .None
+                                    }
+                                }
+                                .None => .None
+                            }
                         } else {
                             .None
                         }
+                    let target = match recalled_pool_ws {
+                        .Some(ws) => ws
+                        .None => resolve_route_workspace(mut runtime, raw_target, window.frame, visible, outputs)
                     }
-                    .None => .None
+                    .Some((raw_target, target))
                 }
-            } else {
-                .None
+                .None => .None
             }
-        let target = match recalled_pool_ws {
-            .Some(ws) => ws
-            .None => resolve_route_workspace(mut runtime, raw_target, window.frame, visible, outputs)
         }
+    if resolved_explicit_route is .Some((raw_target, target)) {
         if !runtime.scope.manages_selector(runtime.workspaces.assignment(target)) {
-            fail .Message("window rule routes to unmanaged workspace $target")
-        }
+            if route_monitor.is_none() {
+                fail .Message("window rule routes to unmanaged workspace $target")
+            }
+        } else {
         let routes_all = runtime.config.routes_every_window(app.bundle_id, window)
         if !launch.force_route && ownership.owns_tiled && routes_all {
             if runtime_replaces_native_tab(
@@ -813,6 +848,7 @@ priv fn FrozenAffinityPolicy.classify_window(
             return .FocusedEmptyDisplay { workspace: empty_ws }
         }
         return .CurrentDisplay
+        }
     }
     if ownership.owns_tiled {
         if hold_non_routed_tab_handoff(

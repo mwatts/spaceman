@@ -249,26 +249,31 @@ pub struct SettingsWindow.Display {
     pub height: i32 = 0
 }
 
-/// One virtual zone inside a split physical display in Settings > Workspaces.
-@derive(Copy, Eq, Show)
+/// One virtual display inside a split physical display in Settings > Workspaces.
+@derive(Eq, Show)
 pub struct SettingsWindow.PhysicalSlice {
     pub weight: u8 = 1u8
     pub layout_override: Option<spaceman.LayoutMode> = .None
     pub effective_layout: spaceman.LayoutMode = .Dwindle
+    pub custom_name: Option<str> = .None
+    pub display_name: str = ""
+    pub routed_apps: Vec<str> = []
 }
 
-/// One connected physical display in Settings > Workspaces, carrying its optional virtual split
-/// and per-display / per-zone tiling layout overrides.
+/// One connected physical display in Settings > Workspaces, carrying its optional virtual split,
+/// custom display names, per-display / per-slice layouts, and associated apps.
 @derive(Eq, Show)
 pub struct SettingsWindow.PhysicalDisplay {
     pub id: str
     pub name: str
+    pub custom_name: Option<str> = .None
     pub width: i32 = 0
     pub height: i32 = 0
     pub is_main: bool = false
     pub is_builtin: bool = false
     pub layout_override: Option<spaceman.LayoutMode> = .None
     pub effective_layout: spaceman.LayoutMode = .Dwindle
+    pub routed_apps: Vec<str> = []
     pub split: Option<spaceman.DisplaySplit> = .None
     pub slices: Vec<SettingsWindow.PhysicalSlice> = []
 }
@@ -295,6 +300,7 @@ pub struct SettingsWindow.Rule {
     pub exact_title: Option<str> = .None
     pub title_contains: Option<str> = .None
     pub action: spaceman.RuleAction
+    pub monitor: Option<str> = .None
     pub every_window: bool = false
 }
 
@@ -456,6 +462,8 @@ pub enum SettingsWindow.Action {
     SetLayout { mode: spaceman.LayoutMode }
     SetDisplaySplit { selector: str, split: Option<spaceman.DisplaySplit> }
     SetDisplayLayout { selector: str, mode: Option<spaceman.LayoutMode> }
+    SetDisplayName { selector: str, name: Option<str> }
+    ToggleDisplayApp { selector: str, bundle_id: Option<str> }
     SetSpacing { spacing: spaceman.Spacing }
     SetPerDisplayWorkspaces { state: spaceman.ToggleState }
     SetWorkspaceMonitor { workspace: spaceman.WorkspaceId, selector: str }
@@ -571,6 +579,10 @@ priv fn settings_write_rule_action(mut out: Vec<u8>, action: spaceman.RuleAction
         .Route { workspace } => {
             wire_write_u8(mut out, SM_SETTINGS_RULE_ROUTE)
             wire_write_workspace(mut out, workspace)
+        }
+        .RouteMonitor => {
+            wire_write_u8(mut out, SM_SETTINGS_RULE_ROUTE_MONITOR)
+            wire_write_u8(mut out, 0u8)
         }
         .Float => {
             wire_write_u8(mut out, SM_SETTINGS_RULE_FLOAT)
@@ -783,6 +795,7 @@ priv fn settings_write_snapshot(
         wire_write_optional_str(mut out, rule.title_contains)
         settings_write_rule_action(mut out, rule.action)
         wire_write_u8(mut out, if rule.every_window { 1u8 } else { 0u8 })
+        wire_write_optional_str(mut out, rule.monitor)
     }
 
     let float_n = std.num.min(snapshot.default_floats.len(), SM_SETTINGS_MAX_DEFAULT_FLOATS)
@@ -830,12 +843,18 @@ priv fn settings_write_snapshot(
         let phys = snapshot.physical_displays[i]
         wire_write_str(mut out, phys.id)
         wire_write_str(mut out, phys.name)
+        wire_write_optional_str(mut out, phys.custom_name)
         wire_write_i32(mut out, phys.width)
         wire_write_i32(mut out, phys.height)
         wire_write_u8(mut out, if phys.is_main { 1u8 } else { 0u8 })
         wire_write_u8(mut out, if phys.is_builtin { 1u8 } else { 0u8 })
         wire_write_u8(mut out, settings_display_layout_to_wire(phys.layout_override))
         wire_write_u8(mut out, settings_layout_to_wire(phys.effective_layout))
+        let app_n = std.num.min(phys.routed_apps.len(), SM_SETTINGS_MAX_DISPLAY_APPS)
+        wire_write_u16(mut out, app_n.to_u16())
+        for a in 0..app_n {
+            wire_write_str(mut out, phys.routed_apps[a])
+        }
         match phys.split {
             .None => wire_write_u8(mut out, 0u8)
             .Some(split) => {
@@ -849,17 +868,25 @@ priv fn settings_write_snapshot(
                 wire_write_u8(mut out, split.main_slice())
                 wire_write_u8(mut out, count.to_u8())
                 for j in 0..count {
-                    let (override_mode, effective_mode): (
-                        Option<spaceman.LayoutMode>,
-                        spaceman.LayoutMode,
-                    ) = if j < phys.slices.len() {
-                        (phys.slices[j].layout_override, phys.slices[j].effective_layout)
-                    } else {
-                        (.None, phys.effective_layout)
-                    }
                     wire_write_u8(mut out, split.weight(j))
-                    wire_write_u8(mut out, settings_display_layout_to_wire(override_mode))
-                    wire_write_u8(mut out, settings_layout_to_wire(effective_mode))
+                    if j < phys.slices.len() {
+                        let slice = phys.slices[j]
+                        wire_write_u8(mut out, settings_display_layout_to_wire(slice.layout_override))
+                        wire_write_u8(mut out, settings_layout_to_wire(slice.effective_layout))
+                        wire_write_optional_str(mut out, slice.custom_name)
+                        wire_write_str(mut out, slice.display_name)
+                        let s_app_n = std.num.min(slice.routed_apps.len(), SM_SETTINGS_MAX_DISPLAY_APPS)
+                        wire_write_u16(mut out, s_app_n.to_u16())
+                        for a in 0..s_app_n {
+                            wire_write_str(mut out, slice.routed_apps[a])
+                        }
+                    } else {
+                        wire_write_u8(mut out, settings_display_layout_to_wire(.None))
+                        wire_write_u8(mut out, settings_layout_to_wire(phys.effective_layout))
+                        wire_write_optional_str(mut out, .None)
+                        wire_write_str(mut out, "")
+                        wire_write_u16(mut out, 0u16)
+                    }
                 }
             }
         }
@@ -1209,6 +1236,14 @@ priv fn settings_decode_action(payload: [u8]) -> SettingsWindow.Action fails { E
             fail Error.wire("unknown settings display layout mode $raw")
         }
         .SetDisplayLayout { selector, mode }
+    } else if cmd == SM_SETTINGS_CMD_SET_DISPLAY_NAME {
+        let selector = wire_read_str(payload, mut cursor)?
+        let name = wire_read_optional_str(payload, mut cursor)?
+        .SetDisplayName { selector, name }
+    } else if cmd == SM_SETTINGS_CMD_TOGGLE_DISPLAY_APP {
+        let selector = wire_read_str(payload, mut cursor)?
+        let bundle_id = wire_read_optional_str(payload, mut cursor)?
+        .ToggleDisplayApp { selector, bundle_id }
     } else {
         fail Error.wire("unknown settings action command $cmd")
     }

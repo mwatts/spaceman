@@ -338,6 +338,7 @@ test "settings_encode_open_with_activity_matches_wire_layout" {
         let _ = wire_read_u8(bytes, mut cursor)?
         let _ = wire_read_u8(bytes, mut cursor)?
         let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
     }
 
     // Default floats
@@ -841,6 +842,40 @@ test "settings_encode_physical_displays_and_decode_split_layout_actions" {
     wire_write_str(mut bad_layout, "UW-UUID#1")
     wire_write_u8(mut bad_layout, 3u8)
     assert (try settings_decode_action(bad_layout)).is_err()
+
+    // Decode SetDisplayName (set and clear).
+    let set_name = settings_test_action_bytes(SM_SETTINGS_CMD_SET_DISPLAY_NAME)
+    wire_write_str(mut set_name, "UW-UUID#1")
+    wire_write_optional_str(mut set_name, .Some("Chat"))
+    assert settings_decode_action(set_name)? == .SetDisplayName {
+        selector: "UW-UUID#1"
+        name: .Some("Chat")
+    }
+
+    let clear_name = settings_test_action_bytes(SM_SETTINGS_CMD_SET_DISPLAY_NAME)
+    wire_write_str(mut clear_name, "UW-UUID#1")
+    wire_write_optional_str(mut clear_name, .None)
+    assert settings_decode_action(clear_name)? == .SetDisplayName {
+        selector: "UW-UUID#1"
+        name: .None
+    }
+
+    // Decode ToggleDisplayApp (single app and clear all).
+    let toggle_app = settings_test_action_bytes(SM_SETTINGS_CMD_TOGGLE_DISPLAY_APP)
+    wire_write_str(mut toggle_app, "UW-UUID#1")
+    wire_write_optional_str(mut toggle_app, .Some("com.apple.Safari"))
+    assert settings_decode_action(toggle_app)? == .ToggleDisplayApp {
+        selector: "UW-UUID#1"
+        bundle_id: .Some("com.apple.Safari")
+    }
+
+    let clear_apps = settings_test_action_bytes(SM_SETTINGS_CMD_TOGGLE_DISPLAY_APP)
+    wire_write_str(mut clear_apps, "UW-UUID#1")
+    wire_write_optional_str(mut clear_apps, .None)
+    assert settings_decode_action(clear_apps)? == .ToggleDisplayApp {
+        selector: "UW-UUID#1"
+        bundle_id: .None
+    }
 }
 
 @derive(Eq, Show)

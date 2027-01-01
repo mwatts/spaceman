@@ -7,6 +7,7 @@ priv const ONE_RULE_ACTION: str = "specify only one of --workspace, --float, --p
 @derive(Copy, Eq, Show)
 priv enum RuleAction {
     Workspace { workspace: spaceman.WorkspaceId }
+    RouteMonitor
     Float
     Pin
     Tile
@@ -19,6 +20,7 @@ priv struct RuleAddOptions {
     priv title: Option<str>
     priv title_contains: Option<str>
     priv action: RuleAction
+    priv monitor: Option<str>
     /// `--windows first|all`, written as the route rule's `windows` key.
     priv windows: Option<spaceman.RouteWindows>
     priv position: Option<u64>
@@ -113,7 +115,7 @@ priv fn rules_add_requests_help(args: [str]) -> bool {
             return true
         }
         let takes_value = match arg {
-            "--app" | "--bundle-id" | "--title" | "--title-contains" | "--workspace" | "--windows" | "--position" => true
+            "--app" | "--bundle-id" | "--title" | "--title-contains" | "--workspace" | "--monitor" | "--windows" | "--position" => true
             _ => false
         }
         if takes_value {
@@ -155,6 +157,7 @@ priv fn parse_rules_add_options(args: [str]) -> RuleAddOptions fails { Error } {
     let title: Option<str> = .None
     let title_contains: Option<str> = .None
     let action: Option<RuleAction> = .None
+    let monitor: Option<str> = .None
     let position: Option<u64> = .None
     let windows: Option<spaceman.RouteWindows> = .None
     let format: OutputFormat = .Text
@@ -203,6 +206,16 @@ priv fn parse_rules_add_options(args: [str]) -> RuleAddOptions fails { Error } {
                 let value = next_rule_flag_value(mut index, args, flag, inline_value)?
                 let workspace = parse_workspace_arg(value)?
                 action = .Some(.Workspace(workspace))
+            }
+            "--monitor" => {
+                if monitor.is_some() {
+                    fail Error { message: "--monitor specified more than once" }
+                }
+                let value = next_rule_flag_value(mut index, args, flag, inline_value)?
+                if spaceman.trimmed_unicode(value).is_empty() {
+                    fail Error { message: "--monitor cannot be empty" }
+                }
+                monitor = .Some(move value)
             }
             "--float" => {
                 if inline_value.is_some() {
@@ -281,12 +294,23 @@ priv fn parse_rules_add_options(args: [str]) -> RuleAddOptions fails { Error } {
     if app.is_none() && title.is_none() && title_contains.is_none() {
         fail Error { message: "rules add requires --app <bundle-id> (or --title <title>)" }
     }
-    let .Some(chosen_action) = action else {
-        fail Error {
-            message: "rules add requires one of --workspace <ws>, --float, --pin, --tile, or --ignore"
+    if monitor.is_some() {
+        if action is .Some(other) && !(other is .Workspace(_)) {
+            fail Error { message: "--monitor applies only to a route rule" }
         }
     }
-    if windows.is_some() && !(chosen_action is .Workspace(_)) {
+    let chosen_action: RuleAction = match action {
+        .Some(selected) => selected
+        .None => if monitor.is_some() {
+            .RouteMonitor
+        } else {
+            fail Error {
+                message: "rules add requires one of --workspace <ws>, --float, --pin, --tile, or --ignore"
+            }
+        }
+    }
+    let is_route = (chosen_action is .Workspace(_)) || (chosen_action is .RouteMonitor)
+    if windows.is_some() && !is_route {
         fail Error { message: "--windows applies only to a route rule; add --workspace <ws>" }
     }
 
@@ -295,6 +319,7 @@ priv fn parse_rules_add_options(args: [str]) -> RuleAddOptions fails { Error } {
         title: move title
         title_contains: move title_contains
         action: chosen_action
+        monitor: move monitor
         windows
         position
         format
@@ -316,6 +341,7 @@ priv fn apply_rules_add_at(
 ) -> str needs { std.sys.Fs } fails { Error } {
     let action_pair: (str, Option<spaceman.WorkspaceId>) = match options.action {
         .Workspace(target) => ("route", .Some(target))
+        .RouteMonitor => ("route", .None)
         .Float => ("float", .None)
         .Pin => ("pin", .None)
         .Tile => ("tile", .None)
@@ -330,6 +356,7 @@ priv fn apply_rules_add_at(
         title_contains: move options.title_contains
         action: move action_name
         workspace
+        monitor: move options.monitor
         windows: options.windows
     }
 
@@ -536,6 +563,7 @@ priv fn run_rules_remove(
             title_contains: entry.title_contains.clone()
             action: entry.action.clone()
             workspace: entry.workspace
+            monitor: entry.monitor.clone()
             windows: entry.windows
         }
         let summary = format_rule_summary(rule)

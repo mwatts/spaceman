@@ -350,6 +350,7 @@ priv const SM_SETTINGS_RULE_FLOAT: u8 = 1u8
 priv const SM_SETTINGS_RULE_PIN: u8 = 2u8
 priv const SM_SETTINGS_RULE_TILE: u8 = 3u8
 priv const SM_SETTINGS_RULE_IGNORE: u8 = 4u8
+priv const SM_SETTINGS_RULE_ROUTE_MONITOR: u8 = 5u8
 
 priv const SM_SETTINGS_DEFAULT_FLOAT: u8 = 0u8
 priv const SM_SETTINGS_DEFAULT_TILE: u8 = 1u8
@@ -393,6 +394,7 @@ priv const SM_SETTINGS_MOD_ALL: u8 = 0x0Fu8
 
 priv const SM_SETTINGS_MAX_ACTIVE_WS: u64 = 64u64
 priv const SM_SETTINGS_MAX_DISPLAYS: u64 = 16u64
+priv const SM_SETTINGS_MAX_DISPLAY_APPS: u64 = 32u64
 priv const SM_SETTINGS_MAX_WORKSPACES: u64 = 64u64
 priv const SM_SETTINGS_MAX_LAUNCHES: u64 = 32u64
 priv const SM_SETTINGS_MAX_RULES: u64 = 512u64
@@ -447,6 +449,8 @@ priv const SM_SETTINGS_CMD_RUN_SETUP: u8 = 41u8
 priv const SM_SETTINGS_CMD_SET_SHORTCUT_OPTION_KEY: u8 = 42u8
 priv const SM_SETTINGS_CMD_SET_DISPLAY_SPLIT: u8 = 43u8
 priv const SM_SETTINGS_CMD_SET_DISPLAY_LAYOUT: u8 = 44u8
+priv const SM_SETTINGS_CMD_SET_DISPLAY_NAME: u8 = 45u8
+priv const SM_SETTINGS_CMD_TOGGLE_DISPLAY_APP: u8 = 46u8
 
 // Flat `@repr(C)` structs (all <= 56 bytes, zero implicit padding).
 

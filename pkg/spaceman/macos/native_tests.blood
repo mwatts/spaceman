@@ -2477,6 +2477,7 @@ priv fn native_settings_locate_offsets(
         if i == 1u64 { float_ws_at = cursor.at }
         let _ = wire_read_u8(bytes, mut cursor)? // ws_raw
         let _ = wire_read_bool(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)? // monitor
     }
 
     let float_n = wire_read_u16(bytes, mut cursor)?.to_u64()
@@ -2513,12 +2514,17 @@ priv fn native_settings_locate_offsets(
     for _ in 0..phys_n {
         let _ = wire_read_str(bytes, mut cursor)?
         let _ = wire_read_str(bytes, mut cursor)?
+        let _ = wire_read_optional_str(bytes, mut cursor)?
         let _ = wire_read_i32(bytes, mut cursor)?
         let _ = wire_read_i32(bytes, mut cursor)?
         let _ = wire_read_bool(bytes, mut cursor)?
         let _ = wire_read_bool(bytes, mut cursor)?
         let _ = wire_read_u8(bytes, mut cursor)?
         let _ = wire_read_u8(bytes, mut cursor)?
+        let phys_app_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+        for _ in 0..phys_app_n {
+            let _ = wire_read_str(bytes, mut cursor)?
+        }
         if wire_read_bool(bytes, mut cursor)? {
             let _ = wire_read_u8(bytes, mut cursor)?
             let _ = wire_read_u8(bytes, mut cursor)?
@@ -2527,6 +2533,12 @@ priv fn native_settings_locate_offsets(
                 let _ = wire_read_u8(bytes, mut cursor)?
                 let _ = wire_read_u8(bytes, mut cursor)?
                 let _ = wire_read_u8(bytes, mut cursor)?
+                let _ = wire_read_optional_str(bytes, mut cursor)?
+                let _ = wire_read_str(bytes, mut cursor)?
+                let slice_app_n = wire_read_u16(bytes, mut cursor)?.to_u64()
+                for _ in 0..slice_app_n {
+                    let _ = wire_read_str(bytes, mut cursor)?
+                }
             }
         }
     }
@@ -5239,16 +5251,25 @@ test "native ghost overlay and focus cues decoders and SlotTier match oracle" {
                             weight: 1u8
                             layout_override: .Some(.Columns)
                             effective_layout: .Columns
+                            custom_name: .Some("Chat")
+                            display_name: "Chat"
+                            routed_apps: ["com.apple.MobileSMS"]
                         },
                         SettingsWindow.PhysicalSlice {
                             weight: 2u8
                             layout_override: .None
                             effective_layout: .Dwindle
+                            custom_name: .Some("Code")
+                            display_name: "Code"
+                            routed_apps: ["com.apple.Terminal"]
                         },
                         SettingsWindow.PhysicalSlice {
                             weight: 1u8
                             layout_override: .Some(.Columns)
                             effective_layout: .Columns
+                            custom_name: .Some("Reference")
+                            display_name: "Reference"
+                            routed_apps: ["com.apple.Safari"]
                         },
                     ]
                 },

@@ -171,6 +171,7 @@ priv fn settings_project_rules(
             exact_title: move entry.exact_title
             title_contains: move entry.title_contains
             action: entry.action
+            monitor: move entry.monitor
             every_window: entry.every_window
         })
     }
