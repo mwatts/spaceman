@@ -11,7 +11,7 @@ priv const APP_LOOP_SETUP_IN_PROGRESS_STATUS: str =
 /// the #770 pass that must finish before held focused input runs.
 @derive(Copy, Eq, Show)
 priv enum InFlightRetile {
-    None
+    Idle
     Regular
     BeforeInput
 }
@@ -86,7 +86,13 @@ pub struct AppLoop {
     priv pending_restart: Option<PendingRestart>
     priv pending_quit: Option<PendingQuit>
     priv next_restore_retry: Option<std.time.Instant>
+    /// Next delay for paused retries when only inaccessible parked windows remain (#968).
+    priv inaccessible_restore_backoff: std.time.Duration
+    /// True while a due non-exit pause-restore retry is held for display sleep or screen lock.
+    priv restore_deferred_for_sleep: bool = false
     priv active_workspaces: Vec<spaceman.WorkspaceId>
+    /// Last non-empty workspace snapshot emitted or compared for distributed notifications (#1076).
+    priv last_workspace_snapshot: Option<WorkspaceChange.Snapshot>
     priv last_error: Option<str>
     priv debug_requests: DebugRequests
     priv state_stream: StateStream
@@ -110,6 +116,7 @@ pub struct AppLoop {
     /// Most recent monotonic timestamp observed by `AppLoop`, used by pure `timer_tolerance`.
     priv last_tick_now: std.time.Instant
     priv config_stamp: Option<std.time.Timestamp>
+    priv config_revision: u64 = 0u64
     priv launch_at_login: UiLaunchAtLogin
     priv ui_dirty: bool
     priv mouse_was_down: bool
@@ -203,7 +210,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         && !start_auto_paused
         && !start_paused_after_update
     let worker = worker_dispatch_new()
-    let initial_retile: InFlightRetile = .None
+    let initial_retile: InFlightRetile = .Idle
 
     LoopHost.set_status_automatic(if automatic { .On } else { .Off })
     if automatic {
@@ -267,8 +274,8 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         last_ghost_displays: []
         focus_border: labs.focus_border
         dim_inactive_displays: labs.dim_inactive_displays
-        latest_focus_cues: UiFocusCues.default()
-        published_focus_cues: UiFocusCues.default()
+        latest_focus_cues: UiFocusCues {}
+        published_focus_cues: UiFocusCues {}
         worker_gesture_in_flight: false
         switch_in_flight: .None
         user_switch_in_flight: false
@@ -285,7 +292,10 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         pending_restart: .None
         pending_quit: .None
         next_restore_retry: .None
+        inaccessible_restore_backoff: spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        restore_deferred_for_sleep: false
         active_workspaces: scope.initial_workspaces()
+        last_workspace_snapshot: .None
         last_error: move hotkey_error
         debug_requests: debug_requests_default()
         state_stream: state_stream_default()
@@ -305,6 +315,7 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
         last_ui_refresh: now
         last_tick_now: now
         config_stamp
+        config_revision: 0u64
         launch_at_login: UiLaunchAtLogin.from_result(launch_status)
         ui_dirty: true
         mouse_was_down: LoopHost.mouse_down()
@@ -338,20 +349,21 @@ pub fn AppLoop.new(move init: AppLoopInit) -> AppLoop needs { LoopHost, spaceman
     } else if start_paused_after_update {
         LoopHost.log("staying paused at startup: paused before update")
     }
-    agent_publish_ui(agent, .Unchanged)
+    agent_publish_ui(agent)
     agent
 }
 
 /// Keeps explicit switch failure toasts concise, title-free, and free of filesystem paths or raw
-/// window/slot IDs. Returns `.None` for the harmless `"No previous workspace"` no-op.
+/// window, slot, or display IDs. Returns `.None` for the harmless `"No previous workspace"` no-op.
 priv fn app_loop_switch_failure_toast(message: str) -> Option<str> {
     if message == "No previous workspace" {
         return .None
     }
-    if std.text.starts_with(message, "Workspace ")
-        && !std.text.contains(message, "/")
-        && !std.text.contains(message, "\n")
-        && !std.text.contains(message, " has no ")
+    if message.starts_with("Workspace ")
+        && !message.contains("/")
+        && !message.contains("\n")
+        && !message.contains(" has no ")
+        && !message.contains(" is not on display ")
     {
         .Some(message.clone())
     } else {
@@ -388,6 +400,9 @@ pub fn AppLoop.drain_fast_actions(
     }
     agent_consume_pre_action_edges(mut agent)
     agent_drain_actions(mut agent)
+    if LoopHost.take_power_off() {
+        agent_handle_power_off(mut agent)
+    }
     if agent.automatic {
         agent_dispatch_pending_input(mut agent)
     }
@@ -402,11 +417,11 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
     }
     let now = LoopHost.now()
     agent.last_tick_now = now
-    agent_check_restart_deadline(mut agent, now)
-    if agent_check_quit_deadline(mut agent, now) is .Some(outcome) {
+    if agent_drain_results(mut agent) is .Some(outcome) {
         return outcome
     }
-    if agent_drain_results(mut agent) is .Some(outcome) {
+    agent_check_restart_deadline(mut agent, now)
+    if agent_check_quit_deadline(mut agent, now) is .Some(outcome) {
         return outcome
     }
 
@@ -415,11 +430,15 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
         return outcome
     }
     agent_drain_actions(mut agent)
+    if LoopHost.take_power_off() {
+        agent_handle_power_off(mut agent)
+    }
     agent_tick_input(mut agent)
     agent_sync_command_tab(mut agent)
     agent_tick_command_tab(mut agent)
     agent_tick_scrub(mut agent)
 
+    agent_maybe_reset_inaccessible_restore_backoff(mut agent)
     let retry_due = match agent.next_restore_retry {
         .Some(retry) => spaceman.instant_ge(LoopHost.now(), retry)
         .None => false
@@ -428,14 +447,29 @@ pub fn AppLoop.tick(mut agent: AppLoop) -> TickOutcome needs { LoopHost, spacema
         && !worker_dispatch_is_busy(agent.worker)
         && retry_due
     {
-        agent.next_restore_retry = .None
-        if !worker_dispatch_send_restore(mut agent.worker) {
-            if agent.exit_intent.is_some() {
-                agent_cancel_unavailable_exit(mut agent)
-            } else {
-                LoopHost.set_status_text("Paused \u{00b7} worker unavailable")
+        if agent.exit_intent.is_none()
+            && (LoopHost.displays_asleep() || LoopHost.screen_locked())
+        {
+            // Keep `next_restore_retry` due and `inaccessible_restore_backoff` uninflated so the
+            // first awake, unlocked tick retries promptly while sleep pacing stays enabled.
+            agent.restore_deferred_for_sleep = true
+        } else {
+            agent.restore_deferred_for_sleep = false
+            agent.next_restore_retry = .None
+            if !worker_dispatch_send_restore(mut agent.worker) {
+                if agent.exit_intent.is_some() {
+                    agent_cancel_unavailable_exit(mut agent)
+                } else {
+                    LoopHost.set_status_text("Paused \u{00b7} worker unavailable")
+                }
             }
         }
+    } else if !worker_dispatch_is_restoring(agent.worker)
+        || worker_dispatch_is_busy(agent.worker)
+        || agent.exit_intent.is_some()
+        || agent.next_restore_retry.is_none()
+    {
+        agent.restore_deferred_for_sleep = false
     }
 
     agent_send_wanted_inventory(mut agent)
@@ -482,14 +516,6 @@ pub fn AppLoop.is_session_lock_noted(agent: AppLoop) -> bool {
     agent.session_lock_noted
 }
 
-/// Applies a `[shortcuts]` table read from `config.toml`, on a Settings save or a hand edit.
-/// A table that cannot be registered leaves the previous hotkeys working and says why.
-pub fn AppLoop.apply_shortcuts(
-    mut agent: AppLoop,
-    move shortcuts: spaceman.Shortcuts,
-) needs { LoopHost, spaceman.InputPort } {
-    agent_apply_shortcuts(mut agent, move shortcuts)
-}
 
 /// Holds the hotkeys off for this tick, or lets them back.
 pub fn AppLoop.hold_hotkeys(
@@ -527,37 +553,15 @@ priv fn agent_drain_results(
                     return .None
                 }
                 agent.worker_disconnect_handled = true
-                agent_release_hotkeys(mut agent)
-                input_queue_clear(mut agent.pending_inputs)
-                agent.retile_before_input = false
-                agent.retile_in_flight = .None
-                gesture_tracker_clear(mut agent.gesture_tracker)
-                agent.worker_gesture_in_flight = false
+                AppLoop.teardown_automatic(mut agent, .WorkerDisconnected)
                 agent.switch_in_flight = .None
                 agent.user_switch_in_flight = false
-                agent_reset_window_overlay(mut agent)
                 agent.window_overlay.in_flight_generation = .None
-                agent_set_drag_outline(mut agent, .None)
-                agent_clear_ghost_displays(mut agent)
-                agent_clear_focus_cues(mut agent)
-                agent.scrub_displays = .None
-                agent.switcher_snapshot = .None
-                builtin_display_clear_auto_pause(mut agent.builtin_display)
-                LoopHost.set_status_automatic(.Off)
-                agent.automatic = false
-                agent_cancel_active_scrub(mut agent)
-                agent_sync_swipe_monitor(mut agent)
-                agent_sync_option_click_guard(mut agent)
-                agent_sync_command_tab(mut agent)
                 worker_dispatch_reset_disconnected(mut agent.worker)
                 agent.pending_restart = .None
-                agent.pending_automatic_start = false
-                agent.session_lock_noted = false
-                agent.pending_session_lock_at = .None
                 agent.next_restore_retry = .None
-                agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
-                agent_fail_pending_state(mut agent, "Worker stopped unexpectedly")
-                agent.ui_dirty = true
+                agent.inaccessible_restore_backoff =
+                    spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
                 if agent.exit_intent.is_some() {
                     agent_cancel_unavailable_exit(mut agent)
                 } else {
@@ -580,7 +584,7 @@ priv fn agent_drain_results(
                 } else {
                     worker_dispatch_finish_command(mut agent.worker)
                     agent.worker_gesture_in_flight = false
-                    agent.retile_in_flight = .None
+                    agent.retile_in_flight = .Idle
                     agent.window_overlay.in_flight_generation = .None
                     agent.switch_in_flight = .None
                     agent.user_switch_in_flight = false
@@ -621,57 +625,9 @@ priv fn agent_drain_results(
                     LoopHost.invalidate_events()
                 }
             }
-            .Restored { failed } => {
-                if worker_dispatch_is_cancelling_restore(agent.worker) {
-                    agent_finish_cancelled_restore(mut agent)
-                } else if failed == 0 {
-                    agent.next_restore_retry = .None
-                    if agent.exit_intent == .Some(.Update) {
-                        // Every parked window is back on screen: only now may the bundle be
-                        // swapped and Spaceman relaunch into it.
-                        match try LoopHost.updater_install() {
-                            .Ok(.Installed { version }) => {
-                                agent_sync_paused_after_update(agent, version)
-                                LoopHost.log("update $version installed; relaunching")
-                                worker_dispatch_stop()
-                                LoopHost.allow_next_termination()
-                                return .Some(.Quit)
-                            }
-                            .Ok(.NeedsReopen { version, error }) => {
-                                agent_sync_paused_after_update(agent, version)
-                                LoopHost.log(
-                                    "update $version installed; manual reopen required: $error",
-                                )
-                                let message =
-                                    "${UPDATE_REOPEN_PREFIX}Spaceman $version is installed; quit and reopen Spaceman ($error)"
-                                agent_finish_update_without_exit(mut agent, message, .StayPaused)
-                            }
-                            .Err(error) => {
-                                LoopHost.clear_paused_after_update()
-                                agent_update_failed(mut agent, error.message)
-                            }
-                        }
-                    } else if agent.exit_intent == .Some(.Terminate) {
-                        LoopHost.updater_install_on_quit()
-                        worker_dispatch_stop()
-                        return .Some(.TerminateAppKit)
-                    } else if agent.exit_intent.is_some() {
-                        LoopHost.updater_install_on_quit()
-                        worker_dispatch_stop()
-                        LoopHost.allow_next_termination()
-                        return .Some(.Quit)
-                    } else {
-                        worker_dispatch_finish_restore(mut agent.worker)
-                        LoopHost.set_status_text(agent_paused_status(agent))
-                        agent.ui_dirty = true
-                    }
-                } else {
-                    worker_dispatch_defer_restore_retry(mut agent.worker)
-                    agent.next_restore_retry = .Some(spaceman.instant_add(
-                        LoopHost.now(),
-                        spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS),
-                    ))
-                    LoopHost.set_status_text("Restoring windows \u{00b7} $failed failed")
+            .Restored { failed, inaccessible } => {
+                if agent_handle_restored(mut agent, failed, inaccessible) is .Some(outcome) {
+                    return .Some(outcome)
                 }
                 if LoopHost.has_state_subscribers() {
                     agent.state_stream.dirty = true
@@ -703,7 +659,7 @@ priv fn agent_handle_automatic_status(
         agent_clear_session_locked(mut agent)
     }
     agent.worker_gesture_in_flight = false
-    let retile_kind = std.mem.replace(mut agent.retile_in_flight, .None)
+    let retile_kind = std.mem.replace(mut agent.retile_in_flight, .Idle)
     let switch = agent.switch_in_flight.take()
     let user_switch = std.mem.replace(mut agent.user_switch_in_flight, false)
     let hold_until: Option<std.time.Instant> = match result {
@@ -755,6 +711,9 @@ priv fn agent_handle_automatic_status(
     }
     let status_text = status_worker_update(mut agent.last_error, retention, summary)
     let now = LoopHost.now()
+    if result is .Err(error) && status_error_observed_desk(error) {
+        agent.last_refresh = now
+    }
     let is_cancelled = result is .Err(.Cancelled)
     if is_cancelled {
         // Re-arm the #770 retile if an activation or Space change cancelled it before it bound the
@@ -780,7 +739,7 @@ priv fn agent_handle_automatic_status(
             // Only `.Retile` evaluates `active_space_hold`; non-retile commands such as
             // `WindowOverlay(.Snapshot)` or `MarkWrong` report `.None` and must not clear an
             // active activation-detected Space-slide hold.
-            if retile_kind != .None {
+            if retile_kind != .Idle {
                 agent.space_hold_until = status.space_hold_until
             } else {
                 let combined = spaceman.instant_optional_max(
@@ -810,6 +769,7 @@ priv fn agent_handle_automatic_status(
             let window_overlay = move status.window_overlay
             let drag_outline = move status.drag_outline
             let ghost_displays = move status.ghost_displays
+            let workspace_snapshot = move status.workspace_snapshot
             agent.active_workspaces = move active
             if agent.hud {
                 if move hud is .Some(event) {
@@ -822,6 +782,7 @@ priv fn agent_handle_automatic_status(
             agent_set_ghost_displays(mut agent, move ghost_displays)
             LoopHost.set_status_layouts(layouts.view_of())
             LoopHost.set_status_menu(menu.view_of())
+            agent_publish_workspace_change(mut agent, move workspace_snapshot)
             .Ok(move window_overlay)
         }
         .Err(_) => {
@@ -843,6 +804,30 @@ priv fn agent_handle_automatic_status(
     }
 }
 
+/// Emits a distributed workspace-change notification when a completed automatic cycle changes the
+/// visible workspace map, managed display set, or focused `(display, workspace)` pair (#1076).
+/// The first non-empty snapshot emits `.Initial` so listeners launched before Spaceman (or kept
+/// alive across a restart) sync without polling.
+priv fn agent_publish_workspace_change(
+    mut agent: AppLoop,
+    move snapshot: Option<WorkspaceChange.Snapshot>,
+) needs { LoopHost } {
+    if agent.exit_intent.is_some() {
+        return
+    }
+    let .Some(current) = move snapshot else {
+        return
+    }
+    if current.displays.is_empty() {
+        return
+    }
+    let change = WorkspaceChange.from_transition(agent.last_workspace_snapshot, current)
+    agent.last_workspace_snapshot = .Some(move current)
+    if move change is .Some(event) {
+        LoopHost.publish_workspace_change(move event)
+    }
+}
+
 /// What the menu reports while tiling has not started.
 priv fn agent_paused_status(agent: AppLoop) -> str {
     // A cycle's window-operation failure belongs to tiling, not to the paused state (#694).
@@ -858,7 +843,20 @@ priv fn agent_paused_status(agent: AppLoop) -> str {
     }
 }
 
+@derive(Copy, Eq)
+priv enum AutomaticStopCause {
+    Requested
+    WorkerDisconnected
+}
+
 priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.InputPort } {
+    AppLoop.teardown_automatic(mut agent, .Requested)
+}
+
+priv fn AppLoop.teardown_automatic(
+    mut agent: AppLoop,
+    cause: AutomaticStopCause,
+) needs { LoopHost, spaceman.InputPort } {
     status_clear_window_operations_failed(mut agent.last_error)
     agent.automatic = false
     agent_cancel_active_scrub(mut agent)
@@ -868,13 +866,15 @@ priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.Inpu
     agent.pending_automatic_start = false
     let _ = setup_requests_take_pending_start(mut agent.setup)
     builtin_display_clear_auto_pause(mut agent.builtin_display)
-    LoopHost.set_cancelled(.On)
+    if cause is .Requested {
+        LoopHost.set_cancelled(.On)
+    }
     agent_release_hotkeys(mut agent)
     agent_sync_command_tab(mut agent)
     agent.switcher_snapshot = .None
     input_queue_clear(mut agent.pending_inputs)
     agent.retile_before_input = false
-    agent.retile_in_flight = .None
+    agent.retile_in_flight = .Idle
     agent.space_hold_until = .None
     agent.session_lock_noted = false
     agent.pending_session_lock_at = .None
@@ -885,9 +885,17 @@ priv fn agent_stop_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.Inpu
     agent_set_drag_outline(mut agent, .None)
     agent_clear_ghost_displays(mut agent)
     agent_clear_focus_cues(mut agent)
-    if agent.exit_intent.is_some() {
-        agent_fail_pending_debug(mut agent, "Spaceman agent is stopping")
-        agent_fail_pending_state(mut agent, "Spaceman agent is stopping")
+    match cause {
+        .Requested => {
+            if agent.exit_intent.is_some() {
+                agent_fail_pending_debug(mut agent, CONTROL_STOPPING_MESSAGE)
+                agent_fail_pending_state(mut agent, CONTROL_STOPPING_MESSAGE)
+            }
+        }
+        .WorkerDisconnected => {
+            agent_fail_pending_debug(mut agent, "Worker stopped unexpectedly")
+            agent_fail_pending_state(mut agent, "Worker stopped unexpectedly")
+        }
     }
     agent.ui_dirty = true
     LoopHost.set_status_automatic(.Off)
@@ -898,6 +906,8 @@ priv fn agent_stop_automatic_and_restore(
     kind: RestoreKind,
 ) needs { LoopHost, spaceman.InputPort } {
     agent_stop_automatic(mut agent)
+    agent.next_restore_retry = .None
+    agent.inaccessible_restore_backoff = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
     worker_dispatch_request_restore(mut agent.worker, kind)
 }
 
@@ -915,19 +925,30 @@ priv fn agent_sync_paused_after_update(agent: AppLoop, version: str) needs { Loo
     }
 }
 
-/// Leaves `ExitIntent.Update` without exiting after parked windows have restored, recording
-/// `message` and optionally resuming automatic tiling.
+/// Leaves `ExitIntent.Update` without exiting after reachable parked windows have restored,
+/// recording `message` and optionally resuming automatic tiling. When staying paused with
+/// inaccessible windows left, keeps the restore retry scheduled instead of dropping to idle.
 priv fn agent_finish_update_without_exit(
     mut agent: AppLoop,
     message: str,
     resume: ResumePolicy,
+    inaccessible: u64,
 ) needs { LoopHost } {
-    worker_dispatch_finish_restore(mut agent.worker)
-    agent.next_restore_retry = .None
     agent.exit_intent = .None
+    LoopHost.set_control_stopping(.Off)
     agent.pending_restart = .None
     let was_resume = std.mem.replace(mut agent.resume_after_update, false)
     let should_resume = was_resume && (resume is .Resume)
+    let base = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+    if inaccessible > 0 && !should_resume {
+        agent.inaccessible_restore_backoff = app_loop_next_inaccessible_backoff(base)
+        worker_dispatch_defer_restore_retry(mut agent.worker)
+        agent.next_restore_retry = .Some(spaceman.instant_add(LoopHost.now(), base))
+    } else {
+        agent.next_restore_retry = .None
+        agent.inaccessible_restore_backoff = base
+        worker_dispatch_finish_restore(mut agent.worker)
+    }
     agent.last_error = .Some(message.clone())
     agent.ui_dirty = true
     LoopHost.set_status_text(message)

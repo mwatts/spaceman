@@ -22,7 +22,7 @@ priv struct DisplaysSuite.ReconnectCase {
 }
 
 priv fn DisplaysSuite.parse_ws(label: str) -> spaceman.WorkspaceId {
-    match (try spaceman.WorkspaceId.parse(label)) {
+    match try spaceman.WorkspaceId.parse(label) {
         .Ok(id) => id
         .Err(_) => {
             assert false
@@ -45,7 +45,7 @@ priv fn DisplaysSuite.outputs_with_bounds(
     move displays: Vec<DisplayOutput>,
     move bounds: Vec<spaceman.Rect>,
 ) -> DisplayOutputs {
-    match (try DisplayOutputs.with_bounds(move displays, move bounds)) {
+    match try DisplayOutputs.with_bounds(move displays, move bounds) {
         .Ok(outputs) => move outputs
         .Err(_) => {
             assert false
@@ -109,6 +109,33 @@ priv fn DisplaysSuite.has_move_call(
         }
     }
     false
+}
+
+priv fn DisplaysSuite.parked_write_count(
+    target: spaceman.PhysicalWindowId,
+) -> u64 needs { Backend.TestControl } {
+    fake_inspect_state { s =>
+        let count: u64 = 0
+        for window in s.parked_writes {
+            if window == target {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
+priv fn DisplaysSuite.repark_log_count(
+    target: spaceman.PhysicalWindowId,
+) -> u64 needs { Backend.TestControl } {
+    let prefix = "displays changed: re-park $target "
+    let count: u64 = 0
+    for line in Backend.TestControl.recorded_logs() {
+        if line.starts_with(prefix) {
+            count += 1
+        }
+    }
+    count
 }
 
 priv fn DisplaysSuite.act_clean(
@@ -1516,6 +1543,175 @@ test "displays: clamshell display change does not adopt hidden windows when repa
     }
 }
 
+test "displays: unreachable window backs off and logs once after a display change" {
+    provide { Backend.Memory } {
+        let before = DisplaysSuite.builtin_1512()
+        let after = DisplaysSuite.external_1080p()
+        let external = after.main().frame
+        let active = test_window(10)
+        let hidden_win = test_window(11)
+        let hidden_ws = test_ws(2)
+        let original = test_rect(0, 31, 1512, 951)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, original))
+            s.frontmost = .Some(active.app)
+            s.frames.insert(active, original)
+            s.server_frames.insert(hidden_win, external)
+        }
+        let runtime = test_runtime_with_parked([(hidden_win, original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), active)
+        test_bind(mut runtime, hidden_ws, hidden_win)
+        runtime.note_outputs(before)
+
+        for _ in 0u64..120u64 {
+            follow_displays(mut runtime, after)
+            Backend.TestControl.advance_ms(500)
+        }
+
+        assert DisplaysSuite.parked_write_count(hidden_win) == 8
+        assert park_table_contains(runtime.parked, hidden_win)
+        assert park_table_awaits_display(runtime.parked, hidden_win)
+        assert runtime.displays.unreachable.contains(hidden_win)
+        assert DisplaysSuite.repark_log_count(hidden_win) == 1
+    }
+}
+
+test "displays: unreachable repark retries at once on space change and resets on next display change" {
+    provide { Backend.Memory } {
+        let before = DisplaysSuite.builtin_1512()
+        let after = DisplaysSuite.external_1080p()
+        let external = after.main().frame
+        let active = test_window(10)
+        let hidden_win = test_window(11)
+        let hidden_ws = test_ws(2)
+        let original = test_rect(0, 31, 1512, 951)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, original))
+            s.frontmost = .Some(active.app)
+            s.frames.insert(active, original)
+            s.server_frames.insert(hidden_win, external)
+        }
+        let runtime = test_runtime_with_parked([(hidden_win, original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), active)
+        test_bind(mut runtime, hidden_ws, hidden_win)
+        runtime.note_outputs(before)
+
+        for _ in 0u64..20u64 {
+            follow_displays(mut runtime, after)
+            Backend.TestControl.advance_ms(500)
+        }
+        let writes = DisplaysSuite.parked_write_count(hidden_win)
+        follow_displays(mut runtime, after)
+        assert DisplaysSuite.parked_write_count(hidden_win) == writes
+        assert runtime.displays.unreachable.contains(hidden_win)
+
+        let moved_at = Backend.now()
+        fake_update_state { mut s =>
+            s.space_changed_at = .Some(moved_at)
+            s.frames.insert(hidden_win, external)
+        }
+        follow_displays(mut runtime, after)
+        assert DisplaysSuite.parked_write_count(hidden_win) == writes + 1
+        assert !park_table_awaits_display(runtime.parked, hidden_win)
+        assert runtime.displays.unreachable.is_empty()
+
+        fake_update_state { mut s =>
+            let _ = s.frames.remove(hidden_win)
+            s.space_changed_at = .None
+            s.server_frames.insert(hidden_win, external)
+        }
+        follow_displays(mut runtime, before)
+        Backend.TestControl.advance_ms(500)
+        follow_displays(mut runtime, before)
+        assert DisplaysSuite.parked_write_count(hidden_win) == writes + 3
+
+        // Backing off again and switching displays clears the active backoff immediately.
+        for _ in 0u64..20u64 {
+            Backend.TestControl.advance_ms(500)
+            follow_displays(mut runtime, before)
+        }
+        let backed_off = DisplaysSuite.parked_write_count(hidden_win)
+        follow_displays(mut runtime, before)
+        assert DisplaysSuite.parked_write_count(hidden_win) == backed_off
+
+        follow_displays(mut runtime, after)
+        assert DisplaysSuite.parked_write_count(hidden_win) == backed_off + 1
+    }
+}
+
+test "displays: unreachable repark resets on space gesture, non-gone outcome, and leaving due" {
+    provide { Backend.Memory } {
+        let before = DisplaysSuite.builtin_1512()
+        let after = DisplaysSuite.external_1080p()
+        let external = after.main().frame
+        let active = test_window(10)
+        let win_a = test_window(11)
+        let win_b = test_window(12)
+        let hidden_ws = test_ws(2)
+        let original = test_rect(0, 31, 1512, 951)
+        fake_update_state { mut s =>
+            s.observation = .Some(test_observation(active, original))
+            s.frontmost = .Some(active.app)
+            s.frames.insert(active, original)
+            s.server_frames.insert(win_a, external)
+            s.server_frames.insert(win_b, external)
+        }
+        let runtime = test_runtime_with_parked([(win_a, original), (win_b, original)])
+        test_bind(mut runtime, spaceman.WorkspaceId.one(), active)
+        test_bind(mut runtime, hidden_ws, win_a)
+        test_bind(mut runtime, hidden_ws, win_b)
+        runtime.note_outputs(before)
+
+        for _ in 0u64..20u64 {
+            follow_displays(mut runtime, after)
+            Backend.TestControl.advance_ms(500)
+        }
+        let writes_a = DisplaysSuite.parked_write_count(win_a)
+        assert DisplaysSuite.repark_log_count(win_a) == 1
+        assert runtime.displays.unreachable.contains(win_a)
+        assert runtime.displays.unreachable.contains(win_b)
+
+        // A Space swipe gesture at or after the last attempt clears backoff at once.
+        let gesture_at = Backend.now()
+        fake_update_state { mut s =>
+            s.space_gesture_at = .Some(gesture_at)
+        }
+        follow_displays(mut runtime, after)
+        assert DisplaysSuite.parked_write_count(win_a) == writes_a + 1
+        assert DisplaysSuite.repark_log_count(win_a) == 2
+
+        // A non-Gone outcome clears `unreachable` and logs while keeping the window due.
+        Backend.TestControl.advance_ms(500)
+        fake_update_state { mut s =>
+            s.space_gesture_at = .None
+            let _ = s.refuses_parking.insert(win_a)
+        }
+        follow_displays(mut runtime, after)
+        assert !runtime.displays.unreachable.contains(win_a)
+        assert park_table_awaits_display(runtime.parked, win_a)
+        assert DisplaysSuite.repark_log_count(win_a) == 3
+        assert runtime.displays.unreachable.contains(win_b)
+
+        // Re-enter `unreachable` for `win_a`, then verify pruning when it leaves `due`.
+        fake_update_state { mut s =>
+            let _ = s.refuses_parking.remove(win_a)
+        }
+        follow_displays(mut runtime, after)
+        assert runtime.displays.unreachable.contains(win_a)
+        assert runtime.displays.unreachable.contains(win_b)
+
+        let _ = park_table_remove(mut runtime.parked, win_a)
+        follow_displays(mut runtime, after)
+        assert !runtime.displays.unreachable.contains(win_a)
+        assert runtime.displays.unreachable.contains(win_b)
+
+        // When the last due window settles, `unreachable` is cleared on the next pass.
+        park_table_display_settled(mut runtime.parked, win_b)
+        follow_displays(mut runtime, after)
+        assert runtime.displays.unreachable.is_empty()
+    }
+}
+
 test "displays: restore-all sends a window from an unplugged display to main" {
     provide { Backend.Memory } {
         let all = test_three_outputs()
@@ -1544,7 +1740,7 @@ test "displays: restore-all sends a window from an unplugged display to main" {
                 remaining.frame = displays[1].frame
             }
             let connected = test_outputs_from([displays[0].clone(), move remaining])
-            assert runtime.execute(.RestoreAll { outputs: .Some(move connected) }) == .Some(.Restored { failed: 0 })
+            assert runtime.execute(.RestoreAll { outputs: .Some(move connected) }) == .Some(.Restored { failed: 0, inaccessible: 0 })
             assert !Backend.TestControl.persisted_parked().contains(win)
             assert all.main().frame.contains_center(DisplaysSuite.must_frame(win))
         }
@@ -1993,7 +2189,7 @@ test "displays: move workspace preserves fullscreen layout and focused tile" {
 
         assert (try move_workspace_to_display(mut runtime, .Next, test_outputs())) is .Ok(_)
         let secondary_frame = test_outputs().displays()[1].frame
-        assert runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(one) is .Monocle
         assert DisplaysSuite.must_frame(first) == secondary_frame
         assert DisplaysSuite.must_frame(second) == secondary_frame
         assert test_focused() == .Some(second)
@@ -2028,7 +2224,7 @@ test "displays: move workspace persisted assignment survives config reload" {
         }
         runtime.replace_config(test_parse_config(saved_two))
         assert runtime.workspaces.assignment(one) == .Main
-        assert !std.text.contains(saved_two, "[[workspaces]]")
+        assert !saved_two.contains("[[workspaces]]")
     }
 }
 
@@ -2248,7 +2444,7 @@ test "displays: minimized window is not refocused or raised by reclaim restore o
         assert (try cycle_workspace(mut rt2, test_outputs())) is .Ok(_)
         assert !DisplaysSuite.has_focus_or_raise_call(target)
         assert rt2.workspaces.windows(one).contains(target)
-        assert rt2.workspaces.deck(one).is_monocle()
+        assert rt2.workspaces.deck(one) is .Monocle
         assert !focus_tracker_restores_fullscreen(rt2.focus, one)
 
         // Case 3: move_workspace_to_display does not raise a set-aside replacement monocle tile.
@@ -2887,8 +3083,8 @@ test "displays: dual 2560x1410 studio displays keep fullscreen layout pinned mai
         Backend.TestControl.set_focused(.Some(sec_a))
         Backend.TestControl.set_frontmost(.Some(sec_a.app))
         DisplaysSuite.act_clean(mut runtime, .ToggleFullscreenLayout, dual)
-        assert runtime.workspaces.deck(ws1).is_monocle()
-        assert runtime.workspaces.deck(ws6).is_monocle()
+        assert runtime.workspaces.deck(ws1) is .Monocle
+        assert runtime.workspaces.deck(ws6) is .Monocle
         assert DisplaysSuite.must_frame(main_a) == test_rect(0, 30, 2560, 1410)
         assert DisplaysSuite.must_frame(main_b) == test_rect(0, 30, 2560, 1410)
         assert DisplaysSuite.must_frame(sec_a) == test_rect(2560, 30, 2560, 1410)
@@ -2930,8 +3126,8 @@ test "displays: dual 2560x1410 studio displays keep fullscreen layout pinned mai
         follow_displays(mut runtime, dual)
         assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(hidden_main), dual_screens.view_of())
         assert !spaceman.Rect.shows_on(DisplaysSuite.must_frame(pinned_seven), dual_screens.view_of())
-        assert runtime.workspaces.deck(ws1).is_monocle()
-        assert runtime.workspaces.deck(ws6).is_monocle()
+        assert runtime.workspaces.deck(ws1) is .Monocle
+        assert runtime.workspaces.deck(ws6) is .Monocle
         assert runtime.workspaces.assignment(ws7) == .Main
     }
 }

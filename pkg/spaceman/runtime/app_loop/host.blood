@@ -2,6 +2,9 @@
 /// its startup, probe, and tick companion types. Zero capabilities, zero FFI, zero unsafe.
 namespace spaceman.runtime
 
+/// Error reply returned to control-socket callers while the agent is stopping.
+pub const CONTROL_STOPPING_MESSAGE: str = "Spaceman agent is stopping"
+
 /// Category of a `LoopHost` operation failure.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum LoopHost.Error.Kind {
@@ -36,6 +39,25 @@ pub enum TickOutcome {
     Continue
     Quit
     TerminateAppKit
+}
+
+/// Why windows from two macOS Spaces may be on screen together.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SpaceSignal {
+    /// Three or four fingers are sliding on the trackpad. Repeats while they stay down, whether or
+    /// not macOS ever changes Space.
+    Gesture
+    /// macOS reported an active-Space change.
+    Changed
+}
+
+/// Combines a pending Space signal with an incoming one; a reported Space change outranks a held
+/// gesture so a swipe cannot mask a real change (#1097).
+pub fn SpaceSignal.merged(pending: Option<SpaceSignal>, incoming: SpaceSignal) -> SpaceSignal {
+    match (pending, incoming) {
+        (.Some(.Changed), _) | (_, .Changed) => .Changed
+        _ => .Gesture
+    }
 }
 
 /// Non-blocking poll result from the worker-to-main channel.
@@ -152,6 +174,8 @@ pub struct HostProbe {
     /// True when `launch_at_login` came from an explicit Toggle/Set request.
     pub login_change_requested: bool = false
     pub config_stamp: Option<std.time.Timestamp> = .None
+    /// Monotonic revision distinguishing same-mtime `config.toml` updates.
+    pub config_revision: u64 = 0u64
     /// The settings read for `config_stamp`, when that config loaded.
     pub config: Option<SettingsSnapshot> = .None
 }
@@ -188,6 +212,7 @@ pub service LoopHost {
     fn respond_control(id: u64, response: std.Result<str, str>)
     fn has_state_subscribers() -> bool
     fn publish_control_state(json: str)
+    fn set_control_stopping(state: spaceman.ToggleState)
     fn send_worker(move command: WorkerCommand) -> bool
     fn try_recv_worker() -> WorkerPoll
     fn set_cancelled(state: spaceman.ToggleState)
@@ -214,7 +239,7 @@ pub service LoopHost {
     fn hover_window_at(point: (i32, i32), outputs: DisplayOutputs) -> Option<u32>
     fn window_server_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
     fn onscreen_window_frames() -> Option<std.BTreeMap<u32, spaceman.Rect>>
-    fn take_active_space_changed() -> bool
+    fn take_space_signal() -> Option<SpaceSignal>
     fn last_active_space_change() -> Option<std.time.Instant>
     fn last_space_gesture() -> Option<std.time.Instant>
     fn mission_control_active(outputs: DisplayOutputs) -> bool
@@ -223,6 +248,7 @@ pub service LoopHost {
     fn take_window_created() -> bool
     fn take_frontmost_changed() -> bool
     fn take_session_locked() -> bool
+    fn take_power_off() -> bool
     fn invalidate_events()
 
     // Taps and symbolic hotkey recovery
@@ -257,10 +283,11 @@ pub service LoopHost {
     fn set_status_menu(menu: [DisplayWorkspaces])
 
     // UI publish and host callbacks
-    fn publish_snapshot(move snapshot: UiAgentSnapshot, config: ConfigChange)
+    fn publish_snapshot(move snapshot: UiAgentSnapshot)
     fn publish_hud(move event: UiHudEvent)
     fn publish_hud_scrub(move scrub: UiHudScrub)
     fn publish_toast(move toast: UiHudEvent.Toast)
+    fn publish_workspace_change(move change: WorkspaceChange)
     fn publish_window_overlay(move news: UiWindowOverlay.News)
     fn publish_switcher(move state: UiSwitcherState) fails { LoopHost.Error }
     fn publish_drag_outline(outline: Option<UiDragOutline>)
@@ -280,7 +307,7 @@ pub service LoopHost {
     fn updater_revision() -> u64
     fn updater_ready() -> bool
     fn updater_check_now()
-    fn updater_confirm_switch()
+    fn updater_confirm_switch(sha256: str)
     fn updater_open_download()
     fn updater_install() -> InstallOutcome fails { LoopHost.Error }
     fn updater_install_on_quit()

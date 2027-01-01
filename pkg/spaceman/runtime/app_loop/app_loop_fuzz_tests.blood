@@ -25,6 +25,7 @@ priv struct AppLoopFuzz.Model {
     priv next_control_id: u64 = 1
     priv pending_sync_controls: Vec<u64> = []
     priv pending_debug_controls: Vec<u64> = []
+    priv pending_state_controls: Vec<u64> = []
     priv seen_overlay_news: u64 = 0
     priv overlay_held: bool = false
     priv mouse_down: bool = false
@@ -76,8 +77,8 @@ priv fn AppLoopFuzz.set_overlay_hold(
     mut model: AppLoopFuzz.Model,
     state: spaceman.ToggleState,
 ) needs { AppLoopInputPort.TestControl } {
-    model.overlay_held = state.is_on()
-    let modifiers = if model.overlay_held { model.overlay_chord } else { spaceman.Modifiers.default() }
+    model.overlay_held = state is .On
+    let modifiers = if model.overlay_held { model.overlay_chord } else { spaceman.Modifiers {} }
     AppLoopInputPort.TestControl.set_pointer_modifiers(spaceman.InputPort.PointerModifiers {
         modifiers
         mouse: if model.mouse_down { .Down } else { .Up }
@@ -103,6 +104,40 @@ priv fn AppLoopFuzz.push_debug_control(
     LoopHost.TestControl.push_control(id, .Debug)
     model.pending_debug_controls.push(id)
     id
+}
+
+priv fn AppLoopFuzz.push_state_control(
+    mut model: AppLoopFuzz.Model,
+) -> u64 needs { LoopHost.TestControl } {
+    let id = model.next_control_id
+    model.next_control_id = id + 1
+    LoopHost.TestControl.push_control(id, .State)
+    model.pending_state_controls.push(id)
+    id
+}
+
+priv fn AppLoopFuzz.sample_state() -> StateSnapshot {
+    StateSnapshot {
+        focused: .None
+        focused_workspace: .None
+        displays: [
+            StateSnapshot.Display {
+                id: "main"
+                name: "Main"
+                workspace: "1"
+                fullscreen_layout: false
+            },
+        ]
+        workspaces: [
+            StateSnapshot.Workspace {
+                id: "1"
+                display: "main"
+                visible: true
+                fullscreen_layout: false
+                windows: []
+            },
+        ]
+    }
 }
 
 priv fn AppLoopFuzz.pick_workspace(mut tape: std.Tape) -> spaceman.WorkspaceId {
@@ -135,7 +170,7 @@ priv fn AppLoopFuzz.build_result(
     mode: AppLoopFuzz.ReplyMode,
 ) -> WorkerResult {
     let interruptible = command.is_interruptible()
-    let cues = UiFocusCues.default()
+    let cues = UiFocusCues {}
     match move command {
         .Action { action, .. } => {
             if mode is .Random {
@@ -191,11 +226,20 @@ priv fn AppLoopFuzz.build_result(
                 .FailRestore => 1
                 .Random => if tape.pick(3) == 0 { 1 } else { 0 }
             }
-            .Restored { failed }
+            let inaccessible: u64 = match mode {
+                .Clean | .FailRestore => 0
+                .Random => if tape.pick(4) == 0 { 1 } else { 0 }
+            }
+            .Restored { failed, inaccessible }
         }
         .Inventory => .Inventory { inventory: spaceman.OnboardingPlan.Inventory.default() }
         .Debug => .Debug { snapshot: .None }
-        .State => .State { snapshot: .None }
+        .State => {
+            let ready = !(mode is .Random) || tape.pick(3) != 0
+            let snapshot: Option<StateSnapshot> =
+                if ready { .Some(AppLoopFuzz.sample_state()) } else { .None }
+            .State { snapshot: move snapshot }
+        }
         .NoteSessionLocked | .Stop => .SessionLockNoted
     }
 }
@@ -296,6 +340,11 @@ priv fn AppLoopFuzz.all_debug_answered(
             return AppLoopFuzz.record_failure(mut tape, step, label, "debug request $id dropped")
         }
     }
+    for id in model.pending_state_controls {
+        if LoopHost.TestControl.control_response(id).is_none() {
+            return AppLoopFuzz.record_failure(mut tape, step, label, "state request $id dropped")
+        }
+    }
     true
 }
 
@@ -338,7 +387,19 @@ priv fn AppLoopFuzz.apply_random_event(
             }
             let _ = AppLoopFuzz.push_sync_control(mut model, move command)
         }
-        3 => { let _ = AppLoopFuzz.push_debug_control(mut model) }
+        3 => match tape.pick(4) {
+            0 => { let _ = AppLoopFuzz.push_debug_control(mut model) }
+            1 => { let _ = AppLoopFuzz.push_state_control(mut model) }
+            2 => {
+                LoopHost.TestControl.set_state_subscribers(.On)
+                let id = model.next_control_id
+                model.next_control_id = id + 1
+                LoopHost.TestControl.push_control(id, .Subscribe)
+            }
+            _ => {
+                LoopHost.TestControl.set_state_subscribers(.Off)
+            }
+        }
         4 => AppLoopFuzz.toggle_lock(mut tape, mut model)
         5 => {
             model.asleep = !model.asleep
@@ -382,13 +443,17 @@ priv fn AppLoopFuzz.apply_random_event(
             let pid = model.frontmost_pid
             let dirty = tape.bool()
             let created = tape.bool()
-            let space = tape.pick(4) == 0
+            let space_pick = tape.pick(4)
             AppLoopFuzz.update_host { mut s =>
                 s.frontmost = .Some(test_app(pid))
                 s.frontmost_changed = true
                 if dirty { s.events_dirty = true }
                 if created { s.window_created = true }
-                if space { s.active_space_changed = true }
+                if space_pick == 0 {
+                    s.space_signal = .Some(SpaceSignal.merged(s.space_signal, .Changed))
+                } else if space_pick == 1 {
+                    s.space_signal = .Some(SpaceSignal.merged(s.space_signal, .Gesture))
+                }
             }
         }
     }
@@ -426,6 +491,7 @@ priv fn AppLoopFuzz.drain_to_quiescence(
                 || agent.pending_session_lock_at.is_some()
                 || !debug_requests_is_empty(agent.debug_requests)
                 || !debug_requests_is_empty(agent.state_stream.requests)
+                || agent.state_stream.dirty
                 || agent.activation_refresh_at.is_some()
                 || agent.observation_recheck.is_some()
                 || agent.mouse_was_down
@@ -450,6 +516,7 @@ priv fn AppLoopFuzz.drain_to_quiescence(
             && agent.pending_session_lock_at.is_none() && agent.next_restore_retry.is_none()
             && debug_requests_is_empty(agent.debug_requests)
             && debug_requests_is_empty(agent.state_stream.requests)
+            && !agent.state_stream.dirty
             && !agent.awaiting_accessibility
             && agent.can_pace_for_sleep()
         {

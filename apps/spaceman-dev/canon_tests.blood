@@ -96,7 +96,7 @@ test "canon catches line rules, trailing bool, bare struct field, and dashes" {
         assert has_error_containing(errs, "abbreviated identifier")
         assert has_error_containing(errs, "legacy .len field")
         assert has_error_containing(errs, "try_ prefix on fn:")
-        assert has_error_containing(errs, "trailing bool param:")
+        assert has_error_containing(errs, "bool param:")
         assert has_error_containing(errs, "bare struct field: pkg/sample/bad.blood: Bad.count: u64")
         assert has_error_containing(errs, "bare struct field: pkg/sample/bad.blood: Split.x: i32")
         assert has_error_containing(errs, "banned fn suffix: pkg/sample/bad.blood:28:")
@@ -270,6 +270,316 @@ test "canon checks repeated file prefixes without capping folder breadth" {
         let report = check_canon(root)?
         assert report.errors.len() == 1
         assert has_error_containing(report.errors.view_of(), "3+ alpha_* files in pkg/wide (3)")
+    }
+}
+
+test "canon enforces DEFAULT_, to_raw, try-form, and test sleep ratchets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-ratchets")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let pub_default = std.text.concat("pub const ", "DEFAULT_LIMIT: u64 = 4")
+        let pub_dotted_default = std.text.concat("pub const ", "Foo.DEFAULT_X: u64 = 4")
+        let priv_default = std.text.concat("priv const ", "DEFAULT_LIMIT: u64 = 4")
+        let let_try = std.text.concat("let _ = ", "try work()")
+        let let_paren_try = std.text.concat("let _ = (", "try work()).is_ok()")
+        let match_try = std.text.concat("match (", "try work()) { .Ok(_) | .Err(_) => {} }")
+        let match_tight_try = std.text.concat("match(", "try x()) { .Ok(_) | .Err(_) => {} }")
+        let match_tuple_try = std.text.concat("match (", "try a(), try b()) { _ => {} }")
+        let sleep_call = std.text.concat("Clock.", "sleep(1)")
+        let qualified_sleep = std.text.concat("std.sys.Clock.", "sleep(1)")
+
+        let prod = "namespace sample\n$pub_default\n$priv_default\npub fn to_raw() -> u8 { 0 }\npriv fn Mode.to_raw() -> u8 { 0 }\npub fn raw() -> u8 { 0 }\npub fn to_raw_bytes() -> u8 { 0 }\npub fn run() {\n    $let_try\n    $match_try\n    let _ = work() ?? 0\n    match try work() { .Ok(_) | .Err(_) => {} }\n    $sleep_call\n    // allowed in comment: $let_try $match_try\n    $let_paren_try\n    $match_tight_try\n    $match_tuple_try\n}\n$pub_dotted_default\n"
+        let test_body = "namespace sample\npriv fn wait_once() {\n    $sleep_call\n    // allowed in comment: $sleep_call\n    $qualified_sleep\n}\n"
+        write_canon_fixture(root, "pkg/sample/package.blood", "Package { name: \"sample\" }\n")?
+        write_canon_fixture(root, "pkg/sample/sample.blood", prod)?
+        write_canon_fixture(root, "pkg/sample/sample_tests.blood", test_body)?
+        write_canon_fixture(root, "vendor/dep/package.blood", "Package { name: \"dep\" }\n")?
+        write_canon_fixture(root, "vendor/dep/dep_tests.blood", "namespace dep\n$pub_default\npriv fn w() { $sleep_call }\n")?
+
+        let report = check_canon(root)?
+        let errs = report.errors.view_of()
+        assert has_error_containing(errs, std.text.concat("pub const ", "DEFAULT_*: pkg/sample/sample.blood:2:"))
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:3:")
+        assert has_error_containing(errs, "to_raw fn (use raw()): pkg/sample/sample.blood:4:")
+        assert has_error_containing(errs, "to_raw fn (use raw()): pkg/sample/sample.blood:5:")
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:6:")
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:7:")
+        assert has_error_containing(errs, std.text.concat("let _ = ", "try: pkg/sample/sample.blood:9:"))
+        assert has_error_containing(errs, std.text.concat("match (", "try: pkg/sample/sample.blood:10:"))
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:11:")
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:12:")
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:13:")
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:14:")
+        assert has_error_containing(errs, std.text.concat("let _ = ", "try: pkg/sample/sample.blood:15:"))
+        assert has_error_containing(errs, std.text.concat("match (", "try: pkg/sample/sample.blood:16:"))
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:17:")
+        assert has_error_containing(errs, std.text.concat("pub const ", "DEFAULT_*: pkg/sample/sample.blood:19:"))
+        assert has_error_containing(errs, std.text.concat("Clock.", "sleep in test file: pkg/sample/sample_tests.blood:3:"))
+        assert !has_error_containing(errs, "pkg/sample/sample_tests.blood:4:")
+        assert has_error_containing(errs, std.text.concat("Clock.", "sleep in test file: pkg/sample/sample_tests.blood:5:"))
+        assert !has_error_containing(errs, "vendor/dep/")
+    }
+}
+
+test "canon rejects enum None variants without false positives on payloads or defaults" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-enum-none")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let prod = "namespace sample\npriv enum Single { None, One }\npub enum Multi {\n    One\n    None\n}\npub enum Generic<T> {\n    None { value: T }\n    SomeValue { value: T }\n}\npriv enum Tuple {\n    None(i32),\n    Other,\n}\npub enum Clean {\n    // None in comment\n    NoneYet\n    WithDefault { x: Option<i32> = .None, label: str = \"None\" }\n    WithTuple(Option<i32>)\n}\npub linear enum LinearToken {\n    None\n    Active\n}\npriv enum Attributed {\n    @tag(1) None\n    Other\n}\n"
+        let test_body = "namespace sample\npriv enum TestKind { Active, None }\n"
+        write_canon_fixture(root, "pkg/sample/package.blood", "Package { name: \"sample\" }\n")?
+        write_canon_fixture(root, "pkg/sample/sample.blood", prod)?
+        write_canon_fixture(root, "pkg/sample/sample_tests.blood", test_body)?
+        write_canon_fixture(root, "vendor/dep/package.blood", "Package { name: \"dep\" }\n")?
+        write_canon_fixture(root, "vendor/dep/dep.blood", "namespace dep\npub enum V { None, One }\n")?
+
+        let report = check_canon(root)?
+        let errs = report.errors.view_of()
+        assert has_error_containing(errs, "enum None variant: pkg/sample/sample.blood:2: Single.None")
+        assert has_error_containing(errs, "enum None variant: pkg/sample/sample.blood:5: Multi.None")
+        assert has_error_containing(errs, "enum None variant: pkg/sample/sample.blood:8: Generic.None")
+        assert has_error_containing(errs, "enum None variant: pkg/sample/sample.blood:12: Tuple.None")
+        assert has_error_containing(errs, "enum None variant: pkg/sample/sample.blood:22: LinearToken.None")
+        assert has_error_containing(errs, "enum None variant: pkg/sample/sample.blood:26: Attributed.None")
+        assert has_error_containing(errs, "enum None variant: pkg/sample/sample_tests.blood:2: TestKind.None")
+        assert !has_error_containing(errs, "Clean")
+        assert !has_error_containing(errs, "vendor/dep/")
+    }
+}
+
+test "canon rejects any non-test bool param while keeping test trailing-bool behavior" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-bool-params")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let prod = "namespace sample\npub fn first(flag: bool, id: u64) -> u64 { id }\npub fn middle(a: u64, flag: bool, b: u64) -> u64 { a + b }\npriv fn last(id: u64, flag: bool) -> u64 { id }\npriv fn defaulted(id: u64, flag: bool = false) -> u64 { id }\npriv fn mutable(mut flag: bool) {}\npriv fn after_arrow(m: Map<str, i32 -> bool>, flag: bool) {}\npriv fn after_shift_default(mask: u32 = 1u32 << 0, flag: bool = false) {}\npriv fn after_fat_arrow(m: Map<str, i32 => bool>, flag: bool) {}\npriv fn after_nested(xs: Vec<Option<i32>>, flag: bool) {}\npriv fn comment_paren(\n    id: u64, // note with )\n    flag: bool,\n) {}\npriv fn spaced_where<T> (flag: bool) where T: Copy {}\npub fn allowed(\n    opt: Option<bool> = .None,\n    items: Vec<bool>,\n    slice: [bool],\n    pred: i32 -> bool,\n    pair: (i32, str) -> bool,\n    from_flag: bool -> i32,\n    cb: i32 -> i32 = { x => x + 1 },\n    sep: str = \")\", // trailing comment\n) {}\n"
+        let test_body = "namespace sample\npriv fn test_leading(flag: bool, id: u64) -> u64 { id }\npriv fn test_trailing(id: u64, flag: bool) -> u64 { id }\npriv fn test_defaulted(id: u64, flag: bool = false) -> u64 { id }\npriv fn test_commented(\n    id: u64,\n    flag: bool, // note\n) -> u64 { id }\n"
+        write_canon_fixture(root, "pkg/sample/package.blood", "Package { name: \"sample\" }\n")?
+        write_canon_fixture(root, "pkg/sample/sample.blood", prod)?
+        write_canon_fixture(root, "pkg/sample/sample_tests.blood", test_body)?
+
+        let report = check_canon(root)?
+        let errs = report.errors.view_of()
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: first: flag: bool")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: middle: flag: bool")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: last: flag: bool")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: defaulted: flag: bool = false")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: mutable: mut flag: bool")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: after_arrow: flag: bool")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: after_shift_default: flag: bool = false")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: after_fat_arrow: flag: bool")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: after_nested: flag: bool")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: comment_paren: flag: bool")
+        assert has_error_containing(errs, "bool param: pkg/sample/sample.blood: spaced_where: flag: bool")
+        assert !has_error_containing(errs, "allowed")
+        assert !has_error_containing(errs, "test_leading")
+        assert has_error_containing(errs, "trailing bool param: pkg/sample/sample_tests.blood: test_trailing(")
+        assert has_error_containing(errs, "trailing bool param: pkg/sample/sample_tests.blood: test_defaulted(")
+        assert has_error_containing(errs, "trailing bool param: pkg/sample/sample_tests.blood: test_commented(")
+    }
+}
+
+test "canon verifies SM_* ABI constant parity on matching expressions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-abi-ok")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let header = "#ifndef SM_GUARD\n#define SM_GUARD\n#define SM_FN(x) ((x) + 1)\n/* #define SM_MAGIC 99 */\n/* multi-line\n   #define SM_COMMENTED 99\n   block comment */\n#define SM_MAGIC 0x31574D53u /* inline */\n#define SM_NEG (-2) // line comment\n#define SM_ZERO (-0)\n#define SM_BIT_A (1u << 0)\n#define SM_BIT_B (1ULL << 1)\n#define SM_ALL (SM_BIT_A | SM_BIT_B)\n#define SM_PAREN_OR ((1u) | (2u))\n#define SM_UCAST ((uint32_t)7)\n#define SM_SCAST ((int32_t)-4)\n#define SM_U8_MAX ((uint8_t)255)\n#define SM_I8_MIN ((int8_t)-128)\n#define SM_I8_MAX ((int8_t)127)\n#define SM_I64_MIN ((int64_t)-9223372036854775808LL)\n#define SM_I64_MAX ((int64_t)9223372036854775807LL)\n#define SM_U64_MAX 0xFFFFFFFFFFFFFFFFULL\n#define SM_TOP_BIT (1ULL << 63)\n#define SM_LLU 1llu\n#define SM_LU 1lu\n#define SM_FOO /*\n*/ 42\nstatic const char *kNote = \"/* not a comment\";\n#define SM_AFTER_STR 12\n#define SM_SAME 5\n#define SM_SAME (5u)\nenum {\n    SM_ENUM_VAL = 9,\n};\n#define SM_EXTRA 42\n#define SM_U8_TOP (1u << 7)\n#define SM_I8_TOP (1 << 6)\n#define SM_U8_PROMO ((uint8_t)1 << 30)\n#endif\n"
+        let onboarding_header = "#pragma once\n#define SM_OB_OP_OPEN 0u\n#define SM_OB_STAGE_W 464.0\n#define SM_OB_LABEL \"ignored\"\n"
+        let switcher_header = "#pragma once\n#define SM_SW_FLAG_A (1u << 0)\n#define SM_SW_FLAG_B (1u << 1)\n#define SM_SW_FLAG_ALL \\\n    (SM_SW_FLAG_A | SM_SW_FLAG_B)\n#define SM_SW_PANEL_W 1440.0\n"
+        let abi = "namespace spaceman.macos\npub const SM_MAGIC: u32 = 0x3157_4D53u32 // ok\npub const SM_NEG: i32 = -2i32\npub const SM_ZERO: i32 = 0i32\npub const SM_BIT_A: u8 = 1u8 << 0\npub const SM_BIT_B: u64 = 1u64 << 1\npub const SM_ALL: u8 = 0x03u8\npub const SM_PAREN_OR: u32 = 3u32\npub const SM_UCAST: u32 = 7u32\npub const SM_SCAST: i32 = -4i32\npub const SM_U8_MAX: u8 = 255u8\npub const SM_I8_MIN: i8 = -128i8\npub const SM_I8_MAX: i8 = 127i8\npub const SM_I64_MIN: i64 = -9223372036854775808i64\npub const SM_I64_MAX: i64 = 9223372036854775807i64\npub const SM_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64\npub const SM_TOP_BIT: u64 = 1u64 << 63\npub const SM_LLU: u64 = 1u64\npub const SM_LU: u64 = 1u64\npub const SM_FOO: u32 = 42u32\npub const SM_AFTER_STR: u32 = 12u32\npub const SM_SAME: u32 = 5u32\npub const SM_ENUM_VAL: u32 = 9u32\npub const SM_U8_TOP: u8 = 1u8 << 7\npub const SM_I8_TOP: i8 = 1i8 << 6\npub const SM_U8_PROMO: u32 = 1u32 << 30\n"
+        let extra = "namespace spaceman.macos\npriv const SM_EXTRA: u32 = 42u32\npriv const SM_OB_OP_OPEN: u8 = 0u8\npriv const SM_SW_FLAG_ALL: u8 = 3u8\n"
+        write_canon_fixture(root, "pkg/spaceman/macos/package.blood", "Package { name: \"spaceman-macos\" }\n")?
+        write_canon_fixture(root, "pkg/spaceman/macos/mac/spaceman_mac.h", header)?
+        write_canon_fixture(root, "pkg/spaceman/macos/mac/onboarding_shared.h", onboarding_header)?
+        write_canon_fixture(root, "pkg/spaceman/macos/mac/switcher_shared.h", switcher_header)?
+        write_canon_fixture(root, "pkg/spaceman/macos/abi.blood", abi)?
+        write_canon_fixture(root, "pkg/spaceman/macos/extra.blood", extra)?
+
+        let report = check_canon(root)?
+        assert report.errors.is_empty()
+    }
+}
+
+test "canon fails closed on SM_* ABI drift, missing header, duplicates, bad exprs, and cycles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-abi-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Missing header when abi.blood exists.
+        let no_header = std.path.join(root, "no-header")
+        write_canon_fixture(no_header, "pkg/spaceman/macos/package.blood", "Package { name: \"spaceman-macos\" }\n")?
+        write_canon_fixture(no_header, "pkg/spaceman/macos/abi.blood", "namespace spaceman.macos\npub const SM_A: u32 = 1u32\n")?
+        let missing_report = check_canon(no_header)?
+        assert has_error_containing(missing_report.errors.view_of(), "missing macOS ABI header:")
+
+        // Missing abi.blood when package.blood exists.
+        let no_abi = std.path.join(root, "no-abi")
+        write_canon_fixture(no_abi, "pkg/spaceman/macos/package.blood", "Package { name: \"spaceman-macos\" }\n")?
+        write_canon_fixture(no_abi, "pkg/spaceman/macos/mac/spaceman_mac.h", "#define SM_A 1\n")?
+        let no_abi_report = check_canon(no_abi)?
+        assert has_error_containing(no_abi_report.errors.view_of(), "missing macOS ABI constants file:")
+
+        // Unterminated block comment in spaceman_mac.h.
+        let unterm = std.path.join(root, "unterm")
+        write_canon_fixture(unterm, "pkg/spaceman/macos/package.blood", "Package { name: \"spaceman-macos\" }\n")?
+        write_canon_fixture(unterm, "pkg/spaceman/macos/mac/spaceman_mac.h", "#define SM_A 1\n/* unterminated\n")?
+        write_canon_fixture(unterm, "pkg/spaceman/macos/abi.blood", "namespace spaceman.macos\npub const SM_A: u32 = 1u32\n")?
+        let unterm_report = check_canon(unterm)?
+        assert has_error_containing(unterm_report.errors.view_of(), "unterminated block comment in pkg/spaceman/macos/mac/spaceman_mac.h")
+
+        // Empty abi.blood (0 SM_* constants).
+        let empty_abi = std.path.join(root, "empty-abi")
+        write_canon_fixture(empty_abi, "pkg/spaceman/macos/package.blood", "Package { name: \"spaceman-macos\" }\n")?
+        write_canon_fixture(empty_abi, "pkg/spaceman/macos/mac/spaceman_mac.h", "#define SM_A 1\n")?
+        write_canon_fixture(empty_abi, "pkg/spaceman/macos/abi.blood", "namespace spaceman.macos\n")?
+        let empty_report = check_canon(empty_abi)?
+        assert has_error_containing(empty_report.errors.view_of(), "no SM_* constants found in pkg/spaceman/macos/abi.blood")
+
+        // Mismatch, missing, duplicates, unparseable, shift overflow, unsigned negative cast, and cycle.
+        let drift = std.path.join(root, "drift")
+        let header = "#define SM_MISMATCH 2\n#define SM_DUP_H 1\n#define SM_DUP_H 2\n#define SM_BAD_H (1 + 2)\n#define SM_BAD_B 3\n#define SM_OVER 0\n#define SM_NEG_CAST ((uint32_t)-1)\n#define SM_CYCLE_A SM_CYCLE_B\n#define SM_CYCLE_B SM_CYCLE_A\n#define SM_DUP_B 7\n#define SM_OTHER 10\n#define SM_FN(x) ((x) + 1)\n/* #define SM_COMMENTED 99 */\n#define SM_OCTAL 0600\n#define SM_U8_OVER ((uint8_t)0x101)\n#define SM_I8_OVER ((int8_t)255)\n#define SM_I32_OVER ((int32_t)0xFFFFFFFFu)\n#define SM_I8_UNDER ((int8_t)-200)\n#define SM_NEG_U (-1u)\n#define SM_NEG_UCAST (-(uint32_t)1)\n#define SM_SHL32 (1u << 32)\n#define SM_SHL64 0\n#define SM_UNPAREN_A 1u | 2u\n#define SM_UNPAREN_B (SM_UNPAREN_A << 1)\n#define SM_CONT 1 \\\n#define SM_CONT_BARE\\\n"
+        let abi = "namespace spaceman.macos\npub const SM_MISMATCH: u32 = 1u32\npub const SM_MISSING: u32 = 1u32\npub const SM_DUP_B: u32 = 7u32\npub const SM_DUP_B: u32 = 7u32\npub const SM_BAD_H: u32 = 3u32\npub const SM_BAD_B: u32 = 1 + 2\npub const SM_OVER: u64 = 2u64 << 63\npub const SM_NEG_CAST: u32 = 1u32\npub const SM_CYCLE_A: u32 = 1u32\npub const SM_FN: u32 = 1u32\npub const SM_COMMENTED: u32 = 99u32\npub const SM_OCTAL: u32 = 600u32\npub const SM_U8_OVER: u8 = 1u8\npub const SM_I8_OVER: i8 = -1i8\npub const SM_I32_OVER: i32 = -1i32\npub const SM_I8_UNDER: i8 = 56i8\npub const SM_NEG_U: u32 = 1u32\npub const SM_NEG_UCAST: u32 = 1u32\npub const SM_SHL32: u32 = 0u32\npub const SM_SHL64: u64 = 1u64 << 64\npub const SM_UNPAREN_B: u32 = 6u32\npub const SM_Foo: u32 = 1u32\npub const Owner.SM_A: u32 = 1u32\npub const SM_X: u32 =\n"
+        let other = "namespace spaceman.macos\npriv const SM_OTHER: u32 = 11u32\n"
+        write_canon_fixture(drift, "pkg/spaceman/macos/package.blood", "Package { name: \"spaceman-macos\" }\n")?
+        write_canon_fixture(drift, "pkg/spaceman/macos/mac/spaceman_mac.h", header)?
+        write_canon_fixture(drift, "pkg/spaceman/macos/abi.blood", abi)?
+        write_canon_fixture(drift, "pkg/spaceman/macos/other.blood", other)?
+
+        let report = check_canon(drift)?
+        let errs = report.errors.view_of()
+        assert has_error_containing(errs, "SM_* constant mismatch for SM_MISMATCH:")
+        assert has_error_containing(errs, "SM_* constant missing in macOS ABI headers: pkg/spaceman/macos/abi.blood:3: SM_MISSING")
+        assert has_error_containing(errs, "duplicate SM_* constant: pkg/spaceman/macos/abi.blood:5: SM_DUP_B")
+        assert has_error_containing(errs, "conflicting duplicate SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h:3: SM_DUP_H")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_BAD_H")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:7: SM_BAD_B")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:8: SM_OVER")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_NEG_CAST")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_CYCLE_A")
+        assert has_error_containing(errs, "SM_* constant mismatch for SM_OTHER:")
+        assert has_error_containing(errs, "SM_* constant missing in macOS ABI headers: pkg/spaceman/macos/abi.blood:11: SM_FN")
+        assert has_error_containing(errs, "SM_* constant missing in macOS ABI headers: pkg/spaceman/macos/abi.blood:12: SM_COMMENTED")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_OCTAL")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_U8_OVER")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_I8_OVER")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_I32_OVER")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_I8_UNDER")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_NEG_U ")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_NEG_UCAST")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_SHL32")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:21: SM_SHL64")
+        assert has_error_containing(errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_UNPAREN_B")
+        assert has_error_containing(errs, "unparenthesized macro reference")
+        assert has_error_containing(errs, "unsupported line continuation in pkg/spaceman/macos/mac/spaceman_mac.h:25: SM_CONT")
+        assert has_error_containing(errs, "unsupported line continuation in pkg/spaceman/macos/mac/spaceman_mac.h:26: SM_CONT_BARE")
+        assert has_error_containing(errs, "unparseable SM_* declaration: pkg/spaceman/macos/abi.blood:23: pub const SM_Foo: u32 = 1u32")
+        assert has_error_containing(errs, "unparseable SM_* declaration: pkg/spaceman/macos/abi.blood:24: pub const Owner.SM_A: u32 = 1u32")
+        assert has_error_containing(errs, "unparseable SM_* declaration: pkg/spaceman/macos/abi.blood:25: pub const SM_X: u32 =")
+    }
+}
+
+test "canon enforces sibling ABI headers, cross-header duplicates, and narrow shift bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-abi-siblings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        // Minimal fixture without package.blood loads sibling headers only if present.
+        let minimal = std.path.join(root, "minimal")
+        write_canon_fixture(minimal, "pkg/spaceman/macos/mac/spaceman_mac.h", "#define SM_A 1u\n")?
+        write_canon_fixture(minimal, "pkg/spaceman/macos/abi.blood", "namespace spaceman.macos\npriv const SM_A: u8 = 1u8\n")?
+        let minimal_report = check_canon(minimal)?
+        assert minimal_report.errors.is_empty()
+
+        // With package.blood, missing sibling headers fail closed.
+        let missing_siblings = std.path.join(root, "missing-siblings")
+        write_canon_fixture(missing_siblings, "pkg/spaceman/macos/package.blood", "Package { name: \"spaceman-macos\" }\n")?
+        write_canon_fixture(missing_siblings, "pkg/spaceman/macos/mac/spaceman_mac.h", "#define SM_A 1u\n")?
+        write_canon_fixture(missing_siblings, "pkg/spaceman/macos/abi.blood", "namespace spaceman.macos\npriv const SM_A: u8 = 1u8\n")?
+        let missing_report = check_canon(missing_siblings)?
+        let missing_errs = missing_report.errors.view_of()
+        assert has_error_containing(missing_errs, "missing macOS ABI header: pkg/spaceman/macos/mac/onboarding_shared.h")
+        assert has_error_containing(missing_errs, "missing macOS ABI header: pkg/spaceman/macos/mac/switcher_shared.h")
+
+        // Cross-header duplicate conflicts (numeric mismatch and unparseable duplicate) and sibling drift.
+        let conflict = std.path.join(root, "conflict")
+        write_canon_fixture(conflict, "pkg/spaceman/macos/package.blood", "Package { name: \"spaceman-macos\" }\n")?
+        write_canon_fixture(conflict, "pkg/spaceman/macos/mac/spaceman_mac.h", "#define SM_SHARED 1u\n#define SM_FLOAT_DUP 1.5\n#define SM_SAME_CROSS 4u\n")?
+        write_canon_fixture(conflict, "pkg/spaceman/macos/mac/onboarding_shared.h", "#define SM_SHARED 2u\n#define SM_FLOAT_DUP 1.5\n#define SM_OB_TAG 9u\n")?
+        write_canon_fixture(conflict, "pkg/spaceman/macos/mac/switcher_shared.h", "#define SM_SAME_CROSS (4)\n")?
+        write_canon_fixture(conflict, "pkg/spaceman/macos/abi.blood", "namespace spaceman.macos\npriv const SM_SHARED: u8 = 1u8\npriv const SM_OB_TAG: u8 = 8u8\n")?
+        let conflict_report = check_canon(conflict)?
+        let conflict_errs = conflict_report.errors.view_of()
+        assert has_error_containing(conflict_errs, "conflicting duplicate SM_* constant in pkg/spaceman/macos/mac/onboarding_shared.h:1: SM_SHARED (first defined in pkg/spaceman/macos/mac/spaceman_mac.h)")
+        assert has_error_containing(conflict_errs, "conflicting duplicate SM_* constant in pkg/spaceman/macos/mac/onboarding_shared.h:2: SM_FLOAT_DUP")
+        assert !has_error_containing(conflict_errs, "SM_SAME_CROSS")
+        assert has_error_containing(conflict_errs, "SM_* constant mismatch for SM_OB_TAG: pkg/spaceman/macos/abi.blood:3 is 8, pkg/spaceman/macos/mac/onboarding_shared.h is 9")
+
+        // Exact narrow-width Blood shifts, unsuffixed '|' narrowing, and C11 uint8_t/uint16_t signed-int promotion UB.
+        let narrow = std.path.join(root, "narrow")
+        let narrow_h = "#define SM_U8_SHL8 0\n#define SM_U8_OVER 0\n#define SM_I8_SHL7 0\n#define SM_U16_SHL16 0\n#define SM_I16_SHL15 0\n#define SM_CU8_SHL31 ((uint8_t)1 << 31)\n#define SM_CU16_SHL31 ((uint16_t)1 << 31)\n#define SM_NEG_CU8 (-(uint8_t)1)\n#define SM_U8_OR_SHL8 0\n#define SM_U8_OR_NEG (-1)\n#define SM_U8_OR_OVER 257\n#define SM_U8_OR_OK 6\n"
+        let narrow_b = "namespace spaceman.macos\npriv const SM_U8_SHL8: u8 = 1u8 << 8\npriv const SM_U8_OVER: u8 = 2u8 << 7\npriv const SM_I8_SHL7: i8 = 1i8 << 7\npriv const SM_U16_SHL16: u16 = 1u16 << 16\npriv const SM_I16_SHL15: i16 = 1i16 << 15\npriv const SM_CU8_SHL31: u32 = 0u32\npriv const SM_CU16_SHL31: u32 = 0u32\npriv const SM_NEG_CU8: i32 = -1i32\npriv const SM_U8_OR_SHL8: u8 = (1u8 | 0) << 8\npriv const SM_U8_OR_NEG: i32 = -(1u8 | 0)\npriv const SM_U8_OR_OVER: u8 = 1u8 | 256\npriv const SM_U8_OR_OK: u8 = (1u8 | 2) << 1\n"
+        write_canon_fixture(narrow, "pkg/spaceman/macos/mac/spaceman_mac.h", narrow_h)?
+        write_canon_fixture(narrow, "pkg/spaceman/macos/abi.blood", narrow_b)?
+        let narrow_report = check_canon(narrow)?
+        let narrow_errs = narrow_report.errors.view_of()
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:2: SM_U8_SHL8")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:3: SM_U8_OVER")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:4: SM_I8_SHL7")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:5: SM_U16_SHL16")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:6: SM_I16_SHL15")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_CU8_SHL31")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_CU16_SHL31")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/mac/spaceman_mac.h: SM_NEG_CU8")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:10: SM_U8_OR_SHL8")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:11: SM_U8_OR_NEG")
+        assert has_error_containing(narrow_errs, "unparseable SM_* constant in pkg/spaceman/macos/abi.blood:12: SM_U8_OR_OVER")
+        assert !has_error_containing(narrow_errs, "SM_U8_OR_OK")
+    }
+}
+
+test "canon checks quoted URLs, generic and single-line structs, and AGENTS.md limits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-canon-structs-agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let url_semi = std.text.concat("    let bad = \"https://example.com\"", ";")
+        let raw_semi = std.text.concat("    let raw_bad = r#\"{\"url\":\"file:///a\"}\"#", ";")
+        let body = "namespace sample\npub fn urls() -> str {\n$url_semi\n    let ok = \"https://example.com\" // trailing comment;\n$raw_semi\n    let raw_ok = r#\"foo\\\"# // comment;\n    let raw_ident = std.r#test.TempDir // comment;\n    ok\n}\npub struct Boxed<T> {\n    pub ok: T\n    bare: u64\n}\npub struct Pair { pub first: i32, second: i32 }\npub struct Endpoint { pub url: str = \"https://example.com\", port: u16 }\npub struct MapWrap { pub items: std.BTreeMap<str, i32>, priv count: u64 }\npub struct QuotedBrace { pub a: str = \"}\", bare: u64 }\npub struct NestedBrace { pub a: Inner = Inner { x: 1 }, bare: u64 }\n"
+        write_canon_fixture(root, "pkg/sample/package.blood", "Package { name: \"sample\" }\n")?
+        write_canon_fixture(root, "pkg/sample/sample.blood", body)?
+
+        let agents = std.bytes.Bytes.with_capacity(8300u64)
+        agents.push_str("# Guide\nSee pkg/sample/sample.blood:42 for details.\n")
+        while agents.len() <= 8192u64 {
+            agents.push_str("Keep this contributor guide concise and under the limit.\n")
+        }
+        write_canon_fixture(root, "AGENTS.md", std.text.from_utf8_lossy(agents.view_of()))?
+
+        let report = check_canon(root)?
+        let errs = report.errors.view_of()
+        assert has_error_containing(errs, "trailing semicolon: pkg/sample/sample.blood:3:")
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:4:")
+        assert has_error_containing(errs, "trailing semicolon: pkg/sample/sample.blood:5:")
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:6:")
+        assert !has_error_containing(errs, "pkg/sample/sample.blood:7:")
+        assert has_error_containing(errs, "bare struct field: pkg/sample/sample.blood: Boxed.bare: u64")
+        assert has_error_containing(errs, "bare struct field: pkg/sample/sample.blood: Pair.second: i32")
+        assert has_error_containing(errs, "bare struct field: pkg/sample/sample.blood: Endpoint.port: u16")
+        assert has_error_containing(errs, "bare struct field: pkg/sample/sample.blood: QuotedBrace.bare: u64")
+        assert has_error_containing(errs, "bare struct field: pkg/sample/sample.blood: NestedBrace.bare: u64")
+        assert !has_error_containing(errs, "MapWrap")
+        assert has_error_containing(errs, "AGENTS.md exceeds 8 KiB")
+        assert has_error_containing(errs, "file:line ref in AGENTS.md:2:")
     }
 }
 

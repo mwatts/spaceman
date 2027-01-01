@@ -62,7 +62,7 @@ priv fn settle_empty_desktop_click(
 
 /// Computes the current `UiFocusCues` for `outputs` and the reported/effective focus.
 ///
-/// Returns `UiFocusCues.default()` immediately when both focus Labs are disabled, during Mission
+/// Returns `UiFocusCues {}` immediately when both focus Labs are disabled, during Mission
 /// Control / App Expose / Show Desktop, or when no active display can be determined.
 priv fn focus_cues_with(
     mut runtime: WorkspaceRuntime,
@@ -73,14 +73,14 @@ priv fn focus_cues_with(
 ) -> UiFocusCues needs { Backend } {
     let labs = runtime.config.labs()
     if !labs.focus_border && !labs.dim_inactive_displays {
-        return UiFocusCues.default()
+        return UiFocusCues {}
     }
     let mission_control_clear = match cache {
         .Some(entry) => entry.mission_control_clear
         .None => false
     }
     if !mission_control_clear && Backend.mission_control_active(outputs) {
-        return UiFocusCues.default()
+        return UiFocusCues {}
     }
     let screens = outputs.screens()
     let all_displays = outputs.displays()
@@ -128,21 +128,19 @@ priv fn focus_cues_with(
                     .Some((index, screen, rect)) => {
                         let display = all_displays[index]
                         let managed = runtime.scope.manages_selector(outputs.selector_for(display))
-                        let own_process = labs.focus_border
+                        let border_candidate = labs.focus_border
                             && managed
-                            && is_own_process(window.app.pid)
-                        let native_fullscreen = labs.focus_border
-                            && managed
-                            && !own_process
+                            && window.window_id != 0u32
+                            && !is_own_process(window.app.pid)
+                        let native_fullscreen = border_candidate
                             && Backend.confirms_native_fullscreen(window)
-                        let next_border: Option<UiFocusBorder> = if labs.focus_border
-                            && managed
-                            && !own_process
+                        let next_border: Option<UiFocusBorder> = if border_candidate
                             && !native_fullscreen
                             && focus_cues_eligible_border_frame(rect, screen)
                         {
                             .Some(UiFocusBorder {
                                 display_id: display.id.clone()
+                                window_id: window.window_id
                                 screen
                                 frame: rect
                             })

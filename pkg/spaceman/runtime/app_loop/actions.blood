@@ -64,12 +64,16 @@ priv fn agent_start_automatic(
             let status = message.clone()
             agent.last_error = .Some(move message)
             agent.ui_dirty = true
+            agent.next_restore_retry = .None
+            agent.inaccessible_restore_backoff =
+                spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
             worker_dispatch_request_restore(mut agent.worker, .Restore)
             LoopHost.set_status_text(status)
             return
         }
     }
     agent.automatic = true
+    agent.inaccessible_restore_backoff = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
     agent.session_lock_noted = false
     agent.pending_session_lock_at = .None
     let _ = LoopHost.take_session_locked()
@@ -131,6 +135,7 @@ priv fn agent_begin_exit(
         _ => .None
     }
     agent.exit_intent = .Some(intent)
+    LoopHost.set_control_stopping(.On)
     agent_stop_automatic_and_restore(mut agent, .Restore)
     if worker_dispatch_is_busy(agent.worker) {
         let status = match intent {
@@ -172,6 +177,20 @@ priv fn agent_handle_worker_action(
     }
 }
 
+priv fn agent_pause_and_restore(
+    mut agent: AppLoop,
+) needs { LoopHost, spaceman.InputPort } {
+    agent.awaiting_accessibility = false
+    builtin_display_on_manual_pause(mut agent.builtin_display)
+    agent_stop_automatic_and_restore(mut agent, .Restore)
+    let status = if worker_dispatch_is_busy(agent.worker) {
+        "Paused"
+    } else {
+        "Paused \u{00b7} worker unavailable"
+    }
+    LoopHost.set_status_text(status)
+}
+
 priv fn agent_handle_ui_action(
     mut agent: AppLoop,
     move action: UiAction,
@@ -179,19 +198,11 @@ priv fn agent_handle_ui_action(
     match move action {
         .ToggleAutomatic => {
             if agent.automatic {
-                agent.awaiting_accessibility = false
                 agent.manually_paused = true
-                builtin_display_on_manual_pause(mut agent.builtin_display)
-                agent_stop_automatic_and_restore(mut agent, .Restore)
-                let status = if worker_dispatch_is_busy(agent.worker) {
-                    "Paused"
-                } else {
-                    "Paused \u{00b7} worker unavailable"
-                }
-                LoopHost.set_status_text(status)
-            } else if worker_dispatch_is_restoring_or_pending(agent.worker)
-                && (tiling_startup_prevents_startup(agent.startup_tiling)
-                    || !worker_dispatch_is_pause_retry_due(agent.worker))
+                agent_pause_and_restore(mut agent)
+            } else if worker_dispatch_blocks_resume(agent.worker)
+                || (tiling_startup_prevents_startup(agent.startup_tiling)
+                    && worker_dispatch_is_restoring_or_pending(agent.worker))
             {
                 LoopHost.set_status_text("Restoring windows...")
             } else if tiling_startup_prevents_startup(agent.startup_tiling) {
@@ -242,7 +253,7 @@ priv fn agent_handle_ui_action(
         }
         .SetHud { state } => {
             // As for `ToggleHud`, the probe's next reading applies the whole saved file.
-            agent.hud = state.is_on()
+            agent.hud = state is .On
             LoopHost.set_status_hud(state)
             agent.ui_dirty = true
         }
@@ -263,7 +274,7 @@ priv fn agent_handle_ui_action(
             agent.ui_dirty = true
         }
         .SetFocusLab { feature, state } => {
-            let enabled = state.is_on()
+            let enabled = state is .On
             match feature {
                 .FocusBorder => agent.focus_border = enabled
                 .DimInactiveDisplays => agent.dim_inactive_displays = enabled
@@ -287,9 +298,9 @@ priv fn agent_handle_ui_action(
                 agent_begin_exit(mut agent, .Update)
             }
         }
-        .ConfirmUpdateSwitch => {
+        .ConfirmUpdateSwitch { sha256 } => {
             agent_clear_update_failed_error(mut agent)
-            LoopHost.updater_confirm_switch()
+            LoopHost.updater_confirm_switch(sha256)
             agent.ui_dirty = true
         }
         .DownloadUpdate => {
@@ -348,6 +359,26 @@ priv fn agent_drain_actions(mut agent: AppLoop) needs { LoopHost, spaceman.Input
                         LoopHost.set_status_text("Terminating \u{00b7} restoring windows...")
                     }
                 }
+                // An explicit Quit during a Restart or Update supersedes it with the bounded Quit
+                // deadline instead of cancelling back to tiling or relaunching into an update.
+                .Ui { action: .Quit } => {
+                    let intent = agent.exit_intent
+                    let restart = agent.pending_restart
+                    let quit = agent.pending_quit
+                    let upgraded = app_loop_upgrade_exit_to_quit(
+                        LoopHost.now(),
+                        mut intent,
+                        mut restart,
+                        mut quit,
+                    )
+                    if upgraded {
+                        agent.exit_intent = intent
+                        agent.pending_restart = restart
+                        agent.pending_quit = quit
+                        agent.resume_after_update = false
+                        LoopHost.set_status_text("Restoring windows...")
+                    }
+                }
                 .Hotkey { id } => agent.input.refuse_hotkey(id, "Spaceman is quitting")
                 _ => {}
             }
@@ -356,9 +387,7 @@ priv fn agent_drain_actions(mut agent: AppLoop) needs { LoopHost, spaceman.Input
         match move action {
             .Ui { action: ui_action } => agent_handle_ui_action(mut agent, move ui_action)
             .ResumeAutomatic => {
-                if worker_dispatch_is_restoring_or_pending(agent.worker)
-                    && !worker_dispatch_is_pause_retry_due(agent.worker)
-                {
+                if worker_dispatch_blocks_resume(agent.worker) {
                     LoopHost.set_status_text("Restoring windows...")
                 } else if !agent.automatic {
                     agent_resume_ending_pause_retries(mut agent)
@@ -387,7 +416,7 @@ priv fn agent_drain_actions(mut agent: AppLoop) needs { LoopHost, spaceman.Input
                         // applied along with this value on the next probe reading.
                         agent.hud = next
                         LoopHost.set_status_hud(next_state)
-                        agent_publish_ui(agent, .Changed)
+                        agent_publish_ui(agent)
                     }
                     .Err(error) => LoopHost.set_status_text(
                         "Could not change Workspace HUD: ${error.message}",
@@ -458,6 +487,30 @@ priv fn app_loop_upgrade_exit_to_terminate(
         return false
     }
     exit_intent = .Some(.Terminate)
+    pending_restart = .None
+    if pending_quit.is_none() {
+        pending_quit = .Some(pending_quit_new(now))
+    }
+    true
+}
+
+/// Upgrades an in-flight `Restart` or `Update` exit to `ExitIntent.Quit`, dropping
+/// `pending_restart` and arming a bounded `pending_quit` deadline. Existing `Quit` and `Terminate`
+/// exits stay unchanged so neither a running deadline nor an AppKit termination gate is disturbed.
+priv fn app_loop_upgrade_exit_to_quit(
+    now: std.time.Instant,
+    mut exit_intent: Option<ExitIntent>,
+    mut pending_restart: Option<PendingRestart>,
+    mut pending_quit: Option<PendingQuit>,
+) -> bool {
+    let upgradeable = match exit_intent {
+        .Some(.Restart) | .Some(.Update) => true
+        _ => false
+    }
+    if !upgradeable {
+        return false
+    }
+    exit_intent = .Some(.Quit)
     pending_restart = .None
     if pending_quit.is_none() {
         pending_quit = .Some(pending_quit_new(now))

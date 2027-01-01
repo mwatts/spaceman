@@ -3,6 +3,26 @@
 /// frames recorded on a removed display would restore off every screen.
 namespace spaceman.runtime
 
+/// Backoff state for a parked window whose display-change re-park returned `ApplyOutcome.Gone`
+/// while WindowServer still lists it (#968).
+@derive(Copy, Eq, Show)
+priv struct UnreachableRepark {
+    priv since: std.time.Instant
+    priv attempted_at: std.time.Instant
+    priv late_attempts: u32
+}
+
+priv fn UnreachableRepark.is_waiting(
+    attempts: UnreachableRepark,
+    now: std.time.Instant,
+) -> bool {
+    if attempts.late_attempts == 0u32 {
+        return false
+    }
+    let delay = inaccessible_retry_delay(attempts.late_attempts)
+    spaceman.duration_lt(spaceman.elapsed_since(attempts.attempted_at, now), delay)
+}
+
 /// The displays the runtime last saw. Which hidden windows still need a re-park
 /// since they changed is the park table's to say.
 @derive(Eq, Show)
@@ -15,10 +35,18 @@ priv struct DisplayWatch {
     /// hidden there by its app, so it still needs a recovery frame and a park write
     /// (#589).
     priv lost: Vec<spaceman.Rect>
+    /// Parked windows whose display-change re-park returned `Gone` while still listed by
+    /// WindowServer, keyed for exponential backoff and repeat-log suppression (#968).
+    priv unreachable: std.BTreeMap<spaceman.PhysicalWindowId, UnreachableRepark>
 }
 
 priv fn display_watch_default() -> DisplayWatch {
-    DisplayWatch { known: .None, previous: .None, lost: [] }
+    DisplayWatch {
+        known: .None
+        previous: .None
+        lost: []
+        unreachable: std.BTreeMap.new()
+    }
 }
 
 /// The displays the runtime last saw.
@@ -377,9 +405,11 @@ priv fn layout_settings(runtime: WorkspaceRuntime, output: spaceman.Rect) -> spa
     } else {
         runtime.config.spacing()
     }
-    spaceman.Settings.for_output(output)
-        .with_spacing(spacing)
-        .with_layout(layout_for_output(runtime, output))
+    spaceman.Settings {
+        spacing
+        layout: layout_for_output(runtime, output)
+        ..spaceman.Settings.for_output(output)
+    }
 }
 
 /// The last known display canvas for `workspace`, or an empty rect before
@@ -417,6 +447,18 @@ priv fn move_tiled_to(
     )
 }
 
+priv fn DisplayWatch.same_identities(left: [DisplayOutput], right: [DisplayOutput]) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        if left[i].id != right[i].id || left[i].frame != right[i].frame {
+            return false
+        }
+    }
+    true
+}
+
 /// Record the current displays. When they differ from the last ones, every
 /// parked window is due a re-park against them.
 priv fn runtime_note_outputs(
@@ -425,11 +467,7 @@ priv fn runtime_note_outputs(
 ) needs { Backend } {
     let first_seen = runtime.displays.known.is_none()
     let changed = match runtime.displays.known {
-        .Some(known) => {
-            let known_frames = known.frames()
-            let current_frames = outputs.frames()
-            !std.slice.eq(known_frames.view_of(), current_frames.view_of())
-        }
+        .Some(known) => !DisplayWatch.same_identities(known.displays(), outputs.displays())
         .None => false
     }
     let display_gaps_changed = runtime.config.has_display_gaps()
@@ -463,6 +501,7 @@ priv fn runtime_note_outputs(
         } else {
             runtime.displays.known.clone()
         }
+        runtime.displays.unreachable.clear()
         // macOS moves windows off a removed display, and Spaceman parks and
         // restores them: a frame read back against a target applied before
         // the change says nothing about what the app accepts, so it must
@@ -617,8 +656,10 @@ priv fn follow_displays(
     }
     let due = park_table_awaiting_display(runtime.parked)
     if due.is_empty() {
+        runtime.displays.unreachable.clear()
         return
     }
+    DisplayWatch.prune_unreachable(mut runtime.displays, due.view_of())
     let visible = std.BTreeSet.new<spaceman.WorkspaceId>()
     for resolved in visible_workspaces(runtime, outputs) {
         let _ = visible.insert(resolved.workspace)
@@ -663,6 +704,7 @@ priv fn follow_displays(
         }
         if settled {
             park_table_display_settled(mut runtime.parked, window)
+            let _ = runtime.displays.unreachable.remove(window)
         }
     }
 }
@@ -706,17 +748,95 @@ priv fn DisplayWatch.repark_for_displays(
     {
         return true
     }
-    let .Some(permit) = repark_permit(runtime.parked, window, target) else {
+    let now = Backend.now()
+    if runtime.displays.unreachable.get_cloned(window) is .Some(attempts) {
+        if space_moved_since(
+            attempts.attempted_at,
+            Backend.active_space_changed_at(),
+            Backend.space_gesture_at(),
+        ) {
+            let _ = runtime.displays.unreachable.remove(window)
+        } else if UnreachableRepark.is_waiting(attempts, now) {
+            return false
+        }
+    }
+    let .Some(permit) = acquire_repark_permit(mut runtime, window, target) else {
         return false
     }
     let outcome = Backend.set_parked_position(move permit)
-    Backend.log("displays changed: re-park $window at $target ($outcome)")
+    let history = DisplayWatch.note_repark_reach(mut runtime, window, outcome, now)
+    if history == .Fresh {
+        Backend.log("displays changed: re-park $window at $target ($outcome)")
+    }
     if outcome != .Applied {
         return false
     }
     park_table_park_applied(mut runtime.parked, window, Backend.now())
     let _ = runtime.omitted_windows.remove(window)
     true
+}
+
+priv fn DisplayWatch.prune_unreachable(
+    mut watch: DisplayWatch,
+    due: [spaceman.PhysicalWindowId],
+) {
+    if watch.unreachable.is_empty() {
+        return
+    }
+    let due_set = std.BTreeSet.new<spaceman.PhysicalWindowId>()
+    for window in due {
+        let _ = due_set.insert(window)
+    }
+    let stale: Vec<spaceman.PhysicalWindowId> = []
+    watch.unreachable.for_each { candidate, _ =>
+        if !due_set.contains(candidate) {
+            stale.push(candidate)
+        }
+    }
+    for candidate in stale {
+        let _ = watch.unreachable.remove(candidate)
+    }
+}
+
+priv fn DisplayWatch.note_repark_reach(
+    mut runtime: WorkspaceRuntime,
+    window: spaceman.PhysicalWindowId,
+    outcome: ApplyOutcome,
+    now: std.time.Instant,
+) -> InaccessibleHistory {
+    if outcome != .Gone {
+        let _ = runtime.displays.unreachable.remove(window)
+        return .Fresh
+    }
+    if runtime.displays.unreachable.get_cloned(window) is .Some(attempts) {
+        let interval = spaceman.duration_from_secs(RESTORE_RETRY_INTERVAL_SECS)
+        let late_attempts = if spaceman.duration_ge(
+            spaceman.elapsed_since(attempts.since, now),
+            interval,
+        ) {
+            std.u32.saturating_add(attempts.late_attempts, 1u32)
+        } else {
+            attempts.late_attempts
+        }
+        runtime.displays.unreachable.insert(
+            window,
+            UnreachableRepark {
+                since: attempts.since
+                attempted_at: now
+                late_attempts
+            },
+        )
+        return .Repeat
+    }
+    runtime.displays.unreachable.insert(
+        window,
+        UnreachableRepark {
+            since: now
+            attempted_at: now
+            late_attempts: 0u32
+        },
+    )
+    .Fresh
 }
 
 /// Recover visible, non-parked owned windows whose on-screen window-server
@@ -728,9 +848,12 @@ priv fn recover_stranded_visible(
     mut runtime: WorkspaceRuntime,
     outputs: DisplayOutputs,
     visible: [ResolvedWorkspace],
-    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
     mut failed: u64,
 ) needs { Backend } {
+    let .Some(server_frames) = server_snapshot else {
+        return
+    }
     if runtime_is_cancelled(runtime) || Backend.mouse_down() {
         return
     }
@@ -954,8 +1077,8 @@ priv fn recovery_target(
 
 /// Pure recovery target for a parked window entering a live workspace.
 ///
-/// When a parked float's recorded display is unplugged (or absent after
-/// restart and off every connected display), or when an oversized float's
+/// When a parked window's recorded display is unplugged (or absent after
+/// restart and off every connected display), or when an oversized window's
 /// center lies outside every connected display, clamps onto its owning
 /// workspace's current display (`output_for`) without mutating `runtime.parked`
 /// or breaking #628 batching. Pause/quit (`restore_all`), unowned, and

@@ -12,6 +12,10 @@ priv fn input_port_error(
     }
 }
 
+priv fn release_input_port_state(move state: std.sync.Shared<std.sync.Mutex<MainHostState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
 /// Live main-thread `InputPort` implementation driving `spaceman.InputSupervisor`.
 pub layer InputPort.Live(
     move paths: AgentPaths,
@@ -22,6 +26,7 @@ pub layer InputPort.Live(
     std.sys.Fs,
     std.sys.Clock,
 } {
+    defer release_input_port_state(move state)
     let journal_failed: std.sync.Shared<std.sync.Atomic<bool>> =
         std.sync.Shared.new_atomic<bool>(false)
     defer release_atomic_bool(move journal_failed)
@@ -112,21 +117,18 @@ pub layer InputPort.Live(
     }
 
     fn toast(message: str) {
-        trigger_hud_toast(state, spaceman.runtime.UiHudEvent.Toast.paused(message))
+        trigger_hud_toast(state, paths.agent_log, spaceman.runtime.UiHudEvent.Toast.paused(message))
     }
 
     fn menu_line(line: Option<str>) {
         let next_line = line.clone()
-        let updated: Option<spaceman.macos.StatusItem.Snapshot> = state.with_mutex { mut s =>
-            if s.status.secure_input_line == next_line {
-                .None
+        let _ = update_status_item(state, paths.agent_log, { mut snapshot: spaceman.macos.StatusItem.Snapshot =>
+            if snapshot.secure_input_line == next_line {
+                false
             } else {
-                s.status.secure_input_line = next_line.clone()
-                .Some(s.status.clone())
+                snapshot.secure_input_line = next_line.clone()
+                true
             }
-        }
-        if updated is .Some(snapshot) {
-            apply_status_item_quiet(snapshot)
-        }
+        })
     }
 }

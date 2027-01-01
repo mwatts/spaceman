@@ -154,14 +154,6 @@ pub enum SettingsWindow.SwipeMode {
     Four
 }
 
-pub fn SettingsWindow.SwipeMode.to_wire(mode: SettingsWindow.SwipeMode) -> u8 {
-    match mode {
-        .Off => SM_SETTINGS_SWIPE_OFF
-        .Three => SM_SETTINGS_SWIPE_THREE
-        .Four => SM_SETTINGS_SWIPE_FOUR
-    }
-}
-
 pub fn SettingsWindow.SwipeMode.from_wire(raw: u8) -> Option<SettingsWindow.SwipeMode> {
     if raw == SM_SETTINGS_SWIPE_OFF {
         .Some(.Off)
@@ -530,7 +522,7 @@ priv fn settings_write_update(
         .Checking => (SM_SETTINGS_UPDATE_CHECKING, .None, .None)
         .UpToDate => (SM_SETTINGS_UPDATE_UP_TO_DATE, .None, .None)
         .Downloading => (SM_SETTINGS_UPDATE_DOWNLOADING, .None, .None)
-        .Ready { version } => (SM_SETTINGS_UPDATE_READY, .Some(version.clone()), .None)
+        .Ready { version } => (SM_SETTINGS_UPDATE_READY, .Some(version.clone()), detail.clone())
         .Switch { channel: target_channel, version } =>
             (SM_SETTINGS_UPDATE_SWITCH, .Some(version.clone()), .Some(target_channel.clone()))
         .Download { version } => (SM_SETTINGS_UPDATE_DOWNLOAD, .Some(version.clone()), .None)
@@ -669,25 +661,7 @@ priv fn settings_write_snapshot(
         }
     }
 
-    match snapshot.login_status {
-        .Off => {
-            wire_write_u8(mut out, SM_LOGIN_DISABLED.to_u8())
-            wire_write_optional_str(mut out, .None)
-        }
-        .On => {
-            wire_write_u8(mut out, SM_LOGIN_ENABLED.to_u8())
-            wire_write_optional_str(mut out, .None)
-        }
-        .NeedsApproval => {
-            wire_write_u8(mut out, SM_LOGIN_REQUIRES_APPROVAL.to_u8())
-            wire_write_optional_str(mut out, .None)
-        }
-        .Failed { message } => {
-            wire_write_u8(mut out, SM_SETTINGS_LOGIN_FAILED)
-            wire_write_u8(mut out, 1u8)
-            wire_write_str(mut out, message)
-        }
-    }
+    wire_write_login_status(mut out, snapshot.login_status)
 
     let hud_style: u8 = match snapshot.hud_style {
         .Icons => SM_HUD_STYLE_ICONS

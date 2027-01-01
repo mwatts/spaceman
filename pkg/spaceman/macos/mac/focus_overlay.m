@@ -1,28 +1,70 @@
 /* Non-activating, click-through focus cues for `[labs] focus_border` and
  * `[labs] dim_inactive_displays`. Mirrors oracle `agent/src/focus_overlay.rs`.
  *
- * Two independent, zero-title visual cues at `SM_LAYER_CLICK_THROUGH` (4):
- *   - Focus Border: one lightweight borderless `NSPanel` sized to the focused
- *     window frame (never full-screen), layer-only (`NSViewLayerContentsRedrawNever`,
- *     no `drawRect:`), continuous 12 pt squircle, 2 pt `border_focus` ring at
- *     alpha 0.92, animated with a 0.14 s `SmSpring` (snaps on display change or
- *     Reduce Motion), released when hidden.
- *   - Focus Dim: one borderless `NSPanel` per dimmed inactive display (pool cap 8),
- *     pure solid-color `CALayer` (`rgba(0, 0, 0, 0.24)`, zero `drawRect:` bitmap),
- *     fading `alphaValue` over 110 ms (snaps on Reduce Motion), released when
- *     undimmed or when its display disconnects.
+ * Two independent, zero-title visual cues:
+ *   - Focus Border: one lightweight non-floating borderless `SmFocusBorderPanel`
+ *     outset 2 pt around the focused window frame (never full-screen), ordered
+ *     directly behind the target window (`orderWindow:NSWindowBelow relativeTo:`)
+ *     at the target's `kCGWindowLayer` (`0..<NSMainMenuWindowLevel`), layer-only
+ *     (`NSViewLayerContentsRedrawNever`, no `drawRect:`), continuous 14 pt outer
+ *     squircle (concentric with 12 pt window corners), 2 pt `border_focus` ring
+ *     at alpha 0.92, snapping immediately on focus change/move/resize with brief
+ *     reveal/leave alpha fades (snapped on Reduce Motion), released when hidden.
+ *   - Focus Dim: one borderless `NSPanel` per dimmed inactive display (pool cap 8)
+ *     at `SM_LAYER_CLICK_THROUGH` (4), pure solid-color `CALayer`
+ *     (`rgba(0, 0, 0, 0.24)`, zero `drawRect:` bitmap), fading `alphaValue` over
+ *     110 ms (snaps on Reduce Motion), released when undimmed or when its display
+ *     disconnects.
  */
 #include "internal.h"
+#include "overlay_draw.h"
 #include "overlay_panel.h"
 #include "spaceman_mac_test.h"
 
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
+#include <stdatomic.h>
+
+static _Atomic uint32_t g_focus_border_window_id = 0u;
+static _Atomic uint32_t g_focus_border_target_wid = 0u;
+static _Atomic int32_t g_focus_border_owner_pid = 0;
+static _Atomic bool g_focus_border_recheck_pending = false;
+static _Atomic bool g_focus_border_recheck_scheduled = false;
+
+uint32_t sm_focus_border_window_id(void) {
+    return atomic_load_explicit(&g_focus_border_window_id, memory_order_acquire);
+}
+
+static uint32_t sm_focus_panel_window_id(NSPanel *panel) {
+    NSInteger number = panel != nil ? panel.windowNumber : 0;
+    return (number > 0 && number <= (NSInteger)UINT32_MAX) ? (uint32_t)number : 0u;
+}
+
+static void sm_focus_publish_border_window_id(NSPanel *panel) {
+    atomic_store_explicit(
+        &g_focus_border_window_id, sm_focus_panel_window_id(panel), memory_order_release);
+}
+
+static void sm_focus_publish_border_target(uint32_t target_wid, int32_t owner_pid) {
+    atomic_store_explicit(&g_focus_border_target_wid, target_wid, memory_order_release);
+    atomic_store_explicit(
+        &g_focus_border_owner_pid, owner_pid > 0 ? owner_pid : 0, memory_order_release);
+}
+
+static bool sm_focus_should_notify_raise(uint32_t active_target_wid, uint32_t raised_wid) {
+    return raised_wid != 0u && active_target_wid == raised_wid;
+}
+
+static bool sm_focus_should_notify_app(int32_t active_owner_pid, int32_t focused_pid) {
+    return focused_pid > 0 && active_owner_pid == focused_pid;
+}
 
 static const uint32_t kSmFocusMaxDimmed = SM_OVERLAY_POOL;
 
 static const CGFloat kSmFocusRadius = 12.0;
 static const CGFloat kSmFocusBorderWidth = 2.0;
+/* Concentric outer radius: kSmFocusRadius + kSmFocusBorderWidth (14.0 pt). */
+static const CGFloat kSmFocusOuterRadius = 14.0;
 static const CGFloat kSmFocusBorderAlpha = 0.92;
 static const CGFloat kSmFocusDimAlpha = 0.24;
 
@@ -30,61 +72,24 @@ static const CGFloat kSmFocusDimAlpha = 0.24;
 static const uint32_t kSmFocusRingDarkHex = 0xa2bcffu;
 static const uint32_t kSmFocusRingLightHex = 0x7698fdu;
 
-static const double kSmFocusTravelSec = 0.14;
 static const double kSmFocusRevealFadeSec = SM_OVERLAY_REVEAL_FADE;
 static const double kSmFocusBorderLeaveFadeSec = 0.090;
 static const double kSmFocusDimFadeSec = 0.110;
 
-static bool sm_focus_rect_equal(SmRect a, SmRect b) {
-    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
-}
-
-static BOOL sm_focus_is_dark(NSAppearance *appearance) {
-    if (appearance == nil) {
-        return YES;
-    }
-    NSAppearanceName match = [appearance bestMatchFromAppearancesWithNames:@[
-        NSAppearanceNameDarkAqua,
-        NSAppearanceNameAqua,
-    ]];
-    return match == nil || [match isEqualToString:NSAppearanceNameDarkAqua];
-}
-
 static NSColor *sm_focus_ring_color(BOOL dark) {
     uint32_t hex = dark ? kSmFocusRingDarkHex : kSmFocusRingLightHex;
-    return [NSColor colorWithSRGBRed:(CGFloat)((hex >> 16) & 0xffu) / 255.0
-                               green:(CGFloat)((hex >> 8) & 0xffu) / 255.0
-                                blue:(CGFloat)(hex & 0xffu) / 255.0
-                               alpha:kSmFocusBorderAlpha];
-}
-
-static NSDictionary<NSString *, id<CAAction>> *sm_focus_no_actions(void) {
-    static NSDictionary<NSString *, id<CAAction>> *actions = nil;
-    if (actions == nil) {
-        id nullObj = NSNull.null;
-        actions = @{
-            @"position": nullObj,
-            @"bounds": nullObj,
-            @"frame": nullObj,
-            @"opacity": nullObj,
-            @"cornerRadius": nullObj,
-            @"borderColor": nullObj,
-            @"borderWidth": nullObj,
-            @"backgroundColor": nullObj,
-        };
-    }
-    return actions;
+    return sm_draw_nscolor(sm_draw_rgb(hex, kSmFocusBorderAlpha));
 }
 
 static CALayer *sm_focus_make_ring_layer(BOOL dark, CGFloat scale) {
     CALayer *layer = [CALayer layer];
-    layer.cornerRadius = kSmFocusRadius;
+    layer.cornerRadius = kSmFocusOuterRadius;
     layer.cornerCurve = kCACornerCurveContinuous;
     layer.backgroundColor = NSColor.clearColor.CGColor;
     layer.borderWidth = kSmFocusBorderWidth;
     layer.borderColor = sm_focus_ring_color(dark).CGColor;
     layer.contentsScale = MAX(1.0, scale);
-    layer.actions = sm_focus_no_actions();
+    layer.actions = sm_overlay_no_actions();
     return layer;
 }
 
@@ -95,7 +100,7 @@ static CALayer *sm_focus_make_dim_layer(CGFloat scale) {
                                                  blue:0.0
                                                 alpha:kSmFocusDimAlpha].CGColor;
     layer.contentsScale = MAX(1.0, scale);
-    layer.actions = sm_focus_no_actions();
+    layer.actions = sm_overlay_no_actions();
     return layer;
 }
 
@@ -115,6 +120,7 @@ static CALayer *sm_focus_make_dim_layer(CGFloat scale) {
 @property(nonatomic, assign) BOOL reduced;
 @property(nonatomic, assign) BOOL hasBorder;
 @property(nonatomic, copy) NSData *borderDisplayId;
+@property(nonatomic, assign) uint32_t borderWindowId;
 @property(nonatomic, assign) SmRect borderScreen;
 @property(nonatomic, assign) SmRect borderFrame;
 @property(nonatomic, strong) NSArray<SmFocusDimTarget *> *dimmedDisplays;
@@ -158,10 +164,12 @@ static SmFocusCuesPayload *sm_focus_decode(const uint8_t *data, size_t len) {
     }
 
     NSData *borderDisplayId = nil;
+    uint32_t borderWindowId = 0u;
     SmRect borderScreen = { 0, 0, 0, 0 };
     SmRect borderFrame = { 0, 0, 0, 0 };
     if (hasBorder == 1u) {
         borderDisplayId = sm_focus_read_utf8_data(&r, &ok);
+        borderWindowId = sm_read_u32_ok(&r, &ok);
         borderScreen = sm_read_rect_ok(&r, &ok);
         borderFrame = sm_read_rect_ok(&r, &ok);
         if (!ok) {
@@ -194,6 +202,7 @@ static SmFocusCuesPayload *sm_focus_decode(const uint8_t *data, size_t len) {
     payload.reduced = (reduced != 0u);
     payload.hasBorder = (hasBorder != 0u);
     payload.borderDisplayId = borderDisplayId;
+    payload.borderWindowId = borderWindowId;
     payload.borderScreen = borderScreen;
     payload.borderFrame = borderFrame;
     payload.dimmedDisplays = dimmed;
@@ -203,9 +212,226 @@ static SmFocusCuesPayload *sm_focus_decode(const uint8_t *data, size_t len) {
 static BOOL sm_focus_payload_wants_border(SmFocusCuesPayload *payload) {
     return payload != nil
         && payload.hasBorder
+        && payload.borderWindowId != 0u
         && payload.borderDisplayId.length > 0
         && payload.borderScreen.width > 0 && payload.borderScreen.height > 0
         && payload.borderFrame.width > 0 && payload.borderFrame.height > 0;
+}
+
+static NSRect sm_focus_border_panel_rect(SmRect borderFrame, double primaryHeight) {
+    NSRect windowRect = NSRectFromCGRect(sm_appkit_from_rect(borderFrame, primaryHeight));
+    return NSInsetRect(windowRect, -kSmFocusBorderWidth, -kSmFocusBorderWidth);
+}
+
+static bool sm_focus_layer_allowed(int64_t layer) {
+    return layer >= 0 && layer < (int64_t)NSMainMenuWindowLevel;
+}
+
+/* Bounded one-shot re-order checks (cumulative 50 ms, 150 ms, 400 ms) after ordering behind a
+ * target or receiving a focus/raise signal. `orderWindow:NSWindowBelow relativeTo:` is a one-shot
+ * z-order write, so when an async AXRaise or activation lands after the border is placed, the
+ * target climbs above an overlapping window and leaves the ring behind it (#1007). Zero timers
+ * remain scheduled once the third check completes. */
+static const double kSmFocusSettleStepDelaysSec[3] = { 0.050, 0.100, 0.250 };
+static const uint32_t kSmFocusSettleStepCount =
+    (uint32_t)(sizeof(kSmFocusSettleStepDelaysSec) / sizeof(kSmFocusSettleStepDelaysSec[0]));
+static const double kSmFocusSettleToleranceSec = 0.010;
+
+typedef struct SmFocusSettleState {
+    uint64_t generation;
+    uint32_t next_step;
+    bool active;
+} SmFocusSettleState;
+
+static double sm_focus_settle_arm(SmFocusSettleState *state) {
+    state->generation += 1u;
+    state->next_step = 1u;
+    state->active = true;
+    return kSmFocusSettleStepDelaysSec[0];
+}
+
+static void sm_focus_settle_cancel(SmFocusSettleState *state) {
+    state->generation += 1u;
+    state->next_step = 0u;
+    state->active = false;
+}
+
+/* Returns true when the firing timer matches the active generation and should check stacking.
+ * Writes the next relative delay into *out_next_delay (0.0 when done). Callers must not cancel
+ * early merely because the border is currently directly below the target: a target whose async
+ * raise has not committed yet still has the border directly below it. */
+static bool sm_focus_settle_fire(
+    SmFocusSettleState *state,
+    uint64_t generation,
+    double *out_next_delay
+) {
+    if (out_next_delay != NULL) {
+        *out_next_delay = 0.0;
+    }
+    if (!state->active || state->generation != generation) {
+        return false;
+    }
+    if (state->next_step < kSmFocusSettleStepCount) {
+        double delay = kSmFocusSettleStepDelaysSec[state->next_step];
+        state->next_step += 1u;
+        if (out_next_delay != NULL) {
+            *out_next_delay = delay;
+        }
+    } else {
+        state->active = false;
+    }
+    return true;
+}
+
+typedef enum SmFocusOrderRelation {
+    SM_FOCUS_ORDER_BELOW = 0,
+    SM_FOCUS_ORDER_DRIFTED = 1,
+    SM_FOCUS_ORDER_TARGET_MISSING = 2,
+} SmFocusOrderRelation;
+
+typedef enum SmFocusReorderAction {
+    SM_FOCUS_REORDER_SKIP = 0,
+    SM_FOCUS_REORDER_ORDER = 1,
+    SM_FOCUS_REORDER_TARGET_MISSING = 2,
+} SmFocusReorderAction;
+
+static SmFocusReorderAction sm_focus_reorder_decision(
+    bool visible,
+    bool hiding,
+    uint32_t target_wid,
+    uint32_t border_wid,
+    bool target_onscreen,
+    NSWindowLevel current_level,
+    NSWindowLevel target_level,
+    SmFocusOrderRelation relation
+) {
+    if (!visible || hiding || target_wid == 0u || target_wid == border_wid) {
+        return SM_FOCUS_REORDER_SKIP;
+    }
+    if (!target_onscreen || relation == SM_FOCUS_ORDER_TARGET_MISSING) {
+        return SM_FOCUS_REORDER_TARGET_MISSING;
+    }
+    if (border_wid == 0u || current_level != target_level
+        || relation == SM_FOCUS_ORDER_DRIFTED) {
+        return SM_FOCUS_REORDER_ORDER;
+    }
+    return SM_FOCUS_REORDER_SKIP;
+}
+
+/* Expects a front-to-back on-screen window ID list. */
+static SmFocusOrderRelation sm_focus_order_relation_ids(
+    const uint32_t *ids,
+    size_t count,
+    uint32_t target_wid,
+    uint32_t border_wid
+) {
+    if (ids == NULL || count == 0u || target_wid == 0u || target_wid == border_wid) {
+        return SM_FOCUS_ORDER_TARGET_MISSING;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        if (ids[i] == target_wid) {
+            if (border_wid != 0u && i + 1u < count && ids[i + 1u] == border_wid) {
+                return SM_FOCUS_ORDER_BELOW;
+            }
+            return SM_FOCUS_ORDER_DRIFTED;
+        }
+    }
+    return SM_FOCUS_ORDER_TARGET_MISSING;
+}
+
+static SmFocusOrderRelation sm_focus_border_order_relation(
+    uint32_t target_wid,
+    uint32_t border_wid
+) {
+    if (target_wid == 0u || border_wid == 0u || target_wid == border_wid) {
+        return SM_FOCUS_ORDER_TARGET_MISSING;
+    }
+    /* Raw CGWindowID array only: avoids dictionary allocation, never touches kCGWindowName, and
+     * queries the full on-screen list instead of kCGWindowListOptionIncludingWindow (which
+     * silently returns nothing for some apps' windows; see ax.m). */
+    CFArrayRef list = CGWindowListCreate(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (list == NULL) {
+        return SM_FOCUS_ORDER_TARGET_MISSING;
+    }
+    CFIndex count = CFArrayGetCount(list);
+    uint32_t pair[2] = { 0u, 0u };
+    size_t n = 0u;
+    for (CFIndex i = 0; i < count; i++) {
+        uint32_t wid = (uint32_t)(uintptr_t)CFArrayGetValueAtIndex(list, i);
+        if (wid == target_wid) {
+            pair[0] = wid;
+            n = 1u;
+            if (i + 1 < count) {
+                pair[1] = (uint32_t)(uintptr_t)CFArrayGetValueAtIndex(list, i + 1);
+                n = 2u;
+            }
+            break;
+        }
+    }
+    CFRelease(list);
+    return sm_focus_order_relation_ids(pair, n, target_wid, border_wid);
+}
+
+static bool sm_focus_target_window_info(
+    uint32_t window_id,
+    NSWindowLevel *out_level,
+    int32_t *out_owner_pid
+) {
+    if (window_id == 0u || out_level == NULL) {
+        return false;
+    }
+    /* CGWindowListCreateDescriptionFromArray takes raw CGWindowID values, not CFNumberRef. */
+    const void *values[1] = { (const void *)(uintptr_t)window_id };
+    CFArrayRef ids = CFArrayCreate(kCFAllocatorDefault, values, 1, NULL);
+    if (ids == NULL) {
+        return false;
+    }
+    CFArrayRef descs = CGWindowListCreateDescriptionFromArray(ids);
+    CFRelease(ids);
+    if (descs == NULL) {
+        return false;
+    }
+    if (CFArrayGetCount(descs) == 0) {
+        CFRelease(descs);
+        return false;
+    }
+    const void *item = CFArrayGetValueAtIndex(descs, 0);
+    bool found = false;
+    int64_t layer = 0;
+    int32_t owner_pid = 0;
+    if (item != NULL && CFGetTypeID(item) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef dict = (CFDictionaryRef)item;
+        int64_t number = 0;
+        bool numberOk = sm_dict_i64(dict, kCGWindowNumber, &number)
+            && number == (int64_t)window_id;
+        const void *onscreenRaw = CFDictionaryGetValue(dict, kCGWindowIsOnscreen);
+        bool onscreen = onscreenRaw != NULL
+            && CFGetTypeID((CFTypeRef)onscreenRaw) == CFBooleanGetTypeID()
+            && CFBooleanGetValue((CFBooleanRef)onscreenRaw) != 0;
+        /* Privacy invariant: never read kCGWindowName. */
+        if (numberOk && onscreen
+            && sm_dict_i64(dict, kCGWindowLayer, &layer)
+            && sm_focus_layer_allowed(layer)) {
+            int64_t raw_pid = 0;
+            if (sm_dict_i64(dict, kCGWindowOwnerPID, &raw_pid)
+                && raw_pid > 0 && raw_pid <= (int64_t)INT32_MAX) {
+                owner_pid = (int32_t)raw_pid;
+            }
+            found = true;
+        }
+    }
+    CFRelease(descs);
+    if (!found) {
+        return false;
+    }
+    *out_level = (NSWindowLevel)layer;
+    if (out_owner_pid != NULL) {
+        *out_owner_pid = owner_pid;
+    }
+    return true;
 }
 
 static BOOL sm_focus_payload_has_desired_cues(SmFocusCuesPayload *payload) {
@@ -240,8 +466,51 @@ static NSScreen *sm_focus_screen_for_uuid(NSData *uuid, CGDirectDisplayID *out_i
 }
 
 /* ------------------------------------------------------------------------- */
-/* Layer-only Focus Border view (tracks live Dark/Light appearance)          */
+/* Unconstrained non-floating Focus Border panel and layer-only view         */
 /* ------------------------------------------------------------------------- */
+
+@interface SmFocusBorderPanel : NSPanel
+@end
+
+@implementation SmFocusBorderPanel
+
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    (void)screen;
+    return frameRect;
+}
+
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+
+- (BOOL)canBecomeMainWindow {
+    return NO;
+}
+
+@end
+
+static NSPanel *sm_focus_border_panel_create(NSRect frame, NSWindowLevel level, BOOL defer) {
+    NSWindowStyleMask mask = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel;
+    SmFocusBorderPanel *panel = [[SmFocusBorderPanel alloc] initWithContentRect:frame
+                                                                      styleMask:mask
+                                                                        backing:NSBackingStoreBuffered
+                                                                          defer:defer];
+    panel.title = @"Spaceman Focus Border";
+    /* Set floatingPanel = NO before assigning level so AppKit does not override it. */
+    panel.floatingPanel = NO;
+    panel.becomesKeyOnlyIfNeeded = YES;
+    panel.hidesOnDeactivate = NO;
+    panel.releasedWhenClosed = NO;
+    panel.opaque = NO;
+    panel.backgroundColor = NSColor.clearColor;
+    panel.hasShadow = NO;
+    panel.acceptsMouseMovedEvents = NO;
+    panel.ignoresMouseEvents = YES;
+    panel.animationBehavior = NSWindowAnimationBehaviorNone;
+    panel.level = level;
+    panel.collectionBehavior = (NSWindowCollectionBehavior)SM_OVERLAY_COLLECTION_BEHAVIOR;
+    return panel;
+}
 
 @interface SmFocusBorderView : NSView
 - (instancetype)initWithFrame:(NSRect)frameRect dark:(BOOL)dark scale:(CGFloat)scale;
@@ -264,7 +533,7 @@ static NSScreen *sm_focus_screen_for_uuid(NSData *uuid, CGDirectDisplayID *out_i
     CALayer *root = [CALayer layer];
     root.backgroundColor = NSColor.clearColor.CGColor;
     root.contentsScale = MAX(1.0, scale);
-    root.actions = sm_focus_no_actions();
+    root.actions = sm_overlay_no_actions();
     self.layer = root;
     self.wantsLayer = YES;
     self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawNever;
@@ -278,7 +547,7 @@ static NSScreen *sm_focus_screen_for_uuid(NSData *uuid, CGDirectDisplayID *out_i
 
 - (void)viewDidChangeEffectiveAppearance {
     [super viewDidChangeEffectiveAppearance];
-    BOOL nextDark = sm_focus_is_dark(self.effectiveAppearance);
+    BOOL nextDark = sm_appearance_is_dark(self.effectiveAppearance);
     if (nextDark != _dark) {
         [self setDark:nextDark];
     }
@@ -305,7 +574,7 @@ static NSScreen *sm_focus_screen_for_uuid(NSData *uuid, CGDirectDisplayID *out_i
     CGFloat w = MAX(0.0, size.width);
     CGFloat h = MAX(0.0, size.height);
     _ringLayer.frame = CGRectMake(0.0, 0.0, w, h);
-    _ringLayer.cornerRadius = MIN(kSmFocusRadius, MIN(w, h) * 0.5);
+    _ringLayer.cornerRadius = MIN(kSmFocusOuterRadius, MIN(w, h) * 0.5);
 }
 
 @end
@@ -409,11 +678,11 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 - (void)applyPayload:(SmFocusCuesPayload *)payload;
 - (void)applyPayload:(SmFocusCuesPayload *)payload snapOnAppear:(BOOL)snapOnAppear;
 - (void)handleScreenParametersChanged;
+- (void)handleBorderFocusOrRaise;
 @end
 
 @implementation SmFocusOverlayController {
     SmFocusCuesPayload *_desired;
-    NSArray<NSData *> *_missingDims;
 
     NSPanel *_borderPanel;
     SmFocusBorderView *_borderView;
@@ -422,23 +691,24 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     BOOL _borderHasDisplay;
     BOOL _borderReduceMotion;
     CGDirectDisplayID _borderDisplayId;
+    uint32_t _borderWindowId;
+    int32_t _borderOwnerPid;
+    NSWindowLevel _borderLevel;
     SmRect _borderScreen;
     SmRect _borderFrame;
+    NSRect _borderPanelRect;
     double _borderPrimaryHeight;
     CGFloat _borderScale;
-    SmSpring _springX;
-    SmSpring _springY;
-    SmSpring _springW;
-    SmSpring _springH;
     double _borderAlpha;
     double _borderAlphaTarget;
     double _borderAlphaRate;
+    SmFocusSettleState _borderSettle;
+    NSTimer *_borderSettleTimer;
 
     SmFocusDimSlot *_dims[SM_OVERLAY_POOL];
 
     SmDisplayLinkDriver *_driver;
-    NSTimer *_disconnectTimer;
-    id<NSObject> _screenParamsObserver;
+    id _screenParamsObserver;
 }
 
 - (instancetype)init {
@@ -454,17 +724,155 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     return self;
 }
 
-- (void)removeScreenParamsObserver {
-    if (_screenParamsObserver != nil) {
-        [[NSNotificationCenter defaultCenter] removeObserver:_screenParamsObserver];
-        _screenParamsObserver = nil;
+- (void)dealloc {
+    [self cancelBorderSettle];
+    sm_focus_publish_border_target(0u, 0);
+    if (_borderPanel != nil) {
+        sm_overlay_panel_release(&_borderPanel);
+        sm_focus_publish_border_window_id(nil);
+    }
+    sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
+    [_driver invalidate];
+}
+
+- (void)armBorderSettleTimerWithDelay:(double)delay generation:(uint64_t)generation {
+    [_borderSettleTimer invalidate];
+    _borderSettleTimer = nil;
+    if (!(delay > 0.0)) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:delay
+                                            repeats:NO
+                                              block:^(NSTimer *fired) {
+        (void)fired;
+        @autoreleasepool {
+            [weakSelf handleBorderSettleTick:generation];
+        }
+    }];
+    timer.tolerance = kSmFocusSettleToleranceSec;
+    _borderSettleTimer = timer;
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)scheduleBorderSettle {
+    if (_borderPanel == nil || !_borderVisible || _borderHiding || _borderWindowId == 0u) {
+        return;
+    }
+    double delay = sm_focus_settle_arm(&_borderSettle);
+    [self armBorderSettleTimerWithDelay:delay generation:_borderSettle.generation];
+}
+
+- (void)cancelBorderSettle {
+    sm_focus_settle_cancel(&_borderSettle);
+    [_borderSettleTimer invalidate];
+    _borderSettleTimer = nil;
+}
+
+- (void)orderBorderPanelBelowTarget:(uint32_t)targetWid {
+    if (_borderPanel == nil || targetWid == 0u) {
+        return;
+    }
+    if (sm_focus_panel_window_id(_borderPanel) == targetWid) {
+        return;
+    }
+    /* Publish before and after ordering so concurrent worker scans exclude the panel immediately. */
+    sm_focus_publish_border_window_id(_borderPanel);
+    [_borderPanel orderWindow:NSWindowBelow relativeTo:(NSInteger)targetWid];
+    sm_focus_publish_border_window_id(_borderPanel);
+}
+
+- (BOOL)reorderBorderWithTargetOnscreen:(BOOL)targetOnscreen
+                            targetLevel:(NSWindowLevel)targetLevel
+                               ownerPid:(int32_t)ownerPid {
+    if (!sm_is_main_thread() || _borderPanel == nil) {
+        return NO;
+    }
+    uint32_t borderWid = sm_focus_panel_window_id(_borderPanel);
+    NSWindowLevel currentLevel = (_borderPanel.level != targetLevel)
+        ? _borderPanel.level
+        : _borderLevel;
+    bool checkBelow = _borderVisible && !_borderHiding
+        && _borderWindowId != 0u && borderWid != 0u
+        && _borderWindowId != borderWid
+        && targetOnscreen && currentLevel == targetLevel;
+    SmFocusOrderRelation relation = checkBelow
+        ? sm_focus_border_order_relation(_borderWindowId, borderWid)
+        : SM_FOCUS_ORDER_DRIFTED;
+    SmFocusReorderAction action = sm_focus_reorder_decision(
+        _borderVisible == YES,
+        _borderHiding == YES,
+        _borderWindowId,
+        borderWid,
+        targetOnscreen == YES,
+        currentLevel,
+        targetLevel,
+        relation
+    );
+    if (action != SM_FOCUS_REORDER_TARGET_MISSING
+        && targetOnscreen && _borderVisible && !_borderHiding
+        && _borderWindowId != 0u && _borderWindowId != borderWid
+        && ownerPid > 0 && ownerPid != _borderOwnerPid) {
+        _borderOwnerPid = ownerPid;
+        sm_focus_publish_border_target(_borderWindowId, _borderOwnerPid);
+    }
+    if (action != SM_FOCUS_REORDER_ORDER) {
+        return NO;
+    }
+    _borderLevel = targetLevel;
+    if (_borderPanel.level != targetLevel) {
+        _borderPanel.level = targetLevel;
+    }
+    [self orderBorderPanelBelowTarget:_borderWindowId];
+    return YES;
+}
+
+- (BOOL)reorderBorderBehindTargetIfNeeded {
+    if (!sm_is_main_thread() || _borderPanel == nil
+        || !_borderVisible || _borderHiding || _borderWindowId == 0u) {
+        return NO;
+    }
+    NSWindowLevel targetLevel = _borderLevel;
+    int32_t ownerPid = 0;
+    bool onscreen = sm_focus_target_window_info(_borderWindowId, &targetLevel, &ownerPid);
+    return [self reorderBorderWithTargetOnscreen:onscreen ? YES : NO
+                                     targetLevel:targetLevel
+                                        ownerPid:ownerPid];
+}
+
+- (void)handleBorderSettleTick:(uint64_t)generation {
+    if (!sm_is_main_thread()) {
+        return;
+    }
+    double nextDelay = 0.0;
+    if (!sm_focus_settle_fire(&_borderSettle, generation, &nextDelay)) {
+        return;
+    }
+    _borderSettleTimer = nil;
+    if (_borderPanel == nil || !_borderVisible || _borderHiding || _borderWindowId == 0u) {
+        sm_focus_settle_cancel(&_borderSettle);
+        return;
+    }
+    [self reorderBorderBehindTargetIfNeeded];
+    if (nextDelay > 0.0 && _borderSettle.active && _borderSettle.generation == generation) {
+        if (_borderPanel != nil && _borderVisible && !_borderHiding && _borderWindowId != 0u) {
+            [self armBorderSettleTimerWithDelay:nextDelay generation:generation];
+        } else {
+            sm_focus_settle_cancel(&_borderSettle);
+        }
     }
 }
 
-- (void)dealloc {
-    [self removeScreenParamsObserver];
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, NO, nil);
-    [_driver invalidate];
+- (void)handleBorderFocusOrRaise {
+    if (!sm_is_main_thread() || _borderPanel == nil
+        || !_borderVisible || _borderHiding || _borderWindowId == 0u) {
+        return;
+    }
+    uint32_t targetWid = _borderWindowId;
+    [self reorderBorderBehindTargetIfNeeded];
+    if (_borderWindowId == targetWid) {
+        [self scheduleBorderSettle];
+    }
 }
 
 - (BOOL)hasAnyActivePanel {
@@ -480,20 +888,25 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 }
 
 - (void)releaseBorderNow {
+    [self cancelBorderSettle];
+    sm_focus_publish_border_target(0u, 0);
     _borderView = nil;
+    /* Order out and close before clearing the published ID so worker scans never see a live
+     * border panel after its exclusion is cleared. */
     sm_overlay_panel_release(&_borderPanel);
+    sm_focus_publish_border_window_id(nil);
     _borderVisible = NO;
     _borderHiding = NO;
     _borderHasDisplay = NO;
     _borderDisplayId = 0;
+    _borderWindowId = 0u;
+    _borderOwnerPid = 0;
+    _borderLevel = NSNormalWindowLevel;
+    _borderPanelRect = NSZeroRect;
     _borderPrimaryHeight = 0.0;
     _borderAlpha = 0.0;
     _borderAlphaTarget = 0.0;
     _borderAlphaRate = 0.0;
-    _springX.initialized = false;
-    _springY.initialized = false;
-    _springW.initialized = false;
-    _springH.initialized = false;
 }
 
 - (void)ensureDriver {
@@ -515,26 +928,13 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     }
     BOOL watchActive = hasPanels || (_desired != nil);
     if (!watchActive) {
-        sm_overlay_disconnect_watch_update(&_disconnectTimer, NO, nil);
-        [self removeScreenParamsObserver];
+        sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
         return;
     }
     __weak typeof(self) weakSelf = self;
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, YES, ^{
-        [weakSelf checkDisplaysConnected];
+    sm_overlay_screen_watch_update(&_screenParamsObserver, YES, ^{
+        [weakSelf handleScreenParametersChanged];
     });
-    if (_screenParamsObserver == nil) {
-        _screenParamsObserver = [[NSNotificationCenter defaultCenter]
-            addObserverForName:NSApplicationDidChangeScreenParametersNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-                        (void)note;
-                        @autoreleasepool {
-                            [weakSelf handleScreenParametersChanged];
-                        }
-                    }];
-    }
 }
 
 - (BOOL)updateConnectedPanels {
@@ -569,7 +969,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     if (!sm_is_main_thread()) {
         return;
     }
-    sm_displays_invalidate_uuid_cache();
     [self updateConnectedPanels];
     if (_desired != nil) {
         [self applyPayload:_desired snapOnAppear:YES];
@@ -578,36 +977,17 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     }
 }
 
-- (void)checkDisplaysConnected {
-    BOOL changed = [self updateConnectedPanels];
-    if (_desired == nil) {
-        if (changed) {
-            [self syncDisconnectWatch];
-        }
-        return;
-    }
-    CGDirectDisplayID target;
-    if (changed || (!_borderVisible && sm_focus_payload_wants_border(_desired)
-        && sm_focus_screen_for_uuid(_desired.borderDisplayId, &target) != nil)) {
-        [self applyPayload:_desired snapOnAppear:YES];
-        return;
-    }
-    for (NSData *uuid in _missingDims) {
-        if (sm_focus_screen_for_uuid(uuid, &target) != nil) {
-            [self applyPayload:_desired snapOnAppear:YES];
-            return;
-        }
-    }
-}
-
 - (void)commitBorderVisuals {
     if (_borderPanel == nil || _borderView == nil) {
         return;
     }
-    CGFloat w = (CGFloat)MAX(1.0, _springW.value);
-    CGFloat h = (CGFloat)MAX(1.0, _springH.value);
-    NSRect frame = NSMakeRect((CGFloat)_springX.value, (CGFloat)_springY.value, w, h);
+    CGFloat w = MAX(1.0, _borderPanelRect.size.width);
+    CGFloat h = MAX(1.0, _borderPanelRect.size.height);
+    NSRect frame = NSMakeRect(_borderPanelRect.origin.x, _borderPanelRect.origin.y, w, h);
 
+    if (_borderPanel.level != _borderLevel) {
+        _borderPanel.level = _borderLevel;
+    }
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (!NSEqualRects(_borderPanel.frame, frame)) {
@@ -624,15 +1004,8 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     BOOL anyMoving = NO;
 
     if (_borderPanel != nil) {
-        double posEps = 0.25 / (double)MAX(1.0, _borderScale);
-        bool moving = false;
-        moving = sm_spring_step(&_springX, dt, posEps) || moving;
-        moving = sm_spring_step(&_springY, dt, posEps) || moving;
-        moving = sm_spring_step(&_springW, dt, posEps) || moving;
-        moving = sm_spring_step(&_springH, dt, posEps) || moving;
-        moving = sm_focus_step_alpha(&_borderAlpha, _borderAlphaTarget, _borderAlphaRate, dt) || moving;
-
-        [self commitBorderVisuals];
+        bool moving = sm_focus_step_alpha(&_borderAlpha, _borderAlphaTarget, _borderAlphaRate, dt);
+        _borderPanel.alphaValue = (CGFloat)MIN(MAX(_borderAlpha, 0.0), 1.0);
 
         if (_borderHiding && _borderAlpha <= 0.001) {
             [self releaseBorderNow];
@@ -672,14 +1045,19 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 
     CGDirectDisplayID targetId = 0;
     NSScreen *screen = nil;
+    NSWindowLevel targetLevel = NSNormalWindowLevel;
+    int32_t targetOwnerPid = 0;
     if (wantBorder) {
         screen = sm_focus_screen_for_uuid(payload.borderDisplayId, &targetId);
-        if (screen == nil) {
+        if (screen == nil
+            || !sm_focus_target_window_info(payload.borderWindowId, &targetLevel, &targetOwnerPid)) {
             wantBorder = NO;
         }
     }
 
     if (!wantBorder) {
+        [self cancelBorderSettle];
+        sm_focus_publish_border_target(0u, 0);
         if (!_borderVisible && !_borderHiding) {
             return NO;
         }
@@ -710,34 +1088,41 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     CGFloat scale = MAX(1.0, screen.backingScaleFactor);
 
     if (wasVisible && !retarget && !primaryHeightChanged
-        && sm_focus_rect_equal(_borderScreen, payload.borderScreen)
-        && sm_focus_rect_equal(_borderFrame, payload.borderFrame)
+        && _borderWindowId == payload.borderWindowId
+        && _borderLevel == targetLevel
+        && sm_rect_equal(_borderScreen, payload.borderScreen)
+        && sm_rect_equal(_borderFrame, payload.borderFrame)
         && _borderReduceMotion == reduceMotion
         && fabs(_borderScale - scale) < 0.01) {
         [_borderView setDark:dark];
+        [self reorderBorderWithTargetOnscreen:YES
+                                  targetLevel:targetLevel
+                                     ownerPid:targetOwnerPid];
         return NO;
     }
 
-    NSRect targetFrame = NSRectFromCGRect(sm_appkit_from_rect(payload.borderFrame, primaryHeight));
+    BOOL targetChanged = !wasVisible || retarget
+        || _borderWindowId != payload.borderWindowId
+        || _borderLevel != targetLevel;
+    NSRect targetFrame = sm_focus_border_panel_rect(payload.borderFrame, primaryHeight);
     BOOL snapAlpha = reduceMotion || (snapOnAppear && (!wasVisible || retarget));
     _borderVisible = YES;
     _borderHiding = NO;
     _borderHasDisplay = YES;
     _borderDisplayId = targetId;
+    _borderWindowId = payload.borderWindowId;
+    _borderOwnerPid = targetOwnerPid;
+    _borderLevel = targetLevel;
+    sm_focus_publish_border_target(_borderWindowId, _borderOwnerPid);
     _borderScreen = payload.borderScreen;
     _borderFrame = payload.borderFrame;
+    _borderPanelRect = targetFrame;
     _borderPrimaryHeight = primaryHeight;
     _borderReduceMotion = reduceMotion;
     _borderScale = scale;
 
     if (_borderPanel == nil) {
-        _borderPanel = sm_overlay_panel_create(
-            @"Spaceman Focus Border",
-            targetFrame,
-            (NSWindowLevel)SM_LAYER_CLICK_THROUGH
-        );
-        _borderPanel.ignoresMouseEvents = YES;
-        _borderPanel.acceptsMouseMovedEvents = NO;
+        _borderPanel = sm_focus_border_panel_create(targetFrame, targetLevel, NO);
         _borderPanel.alphaValue = snapAlpha ? 1.0 : 0.0;
 
         _borderView = [[SmFocusBorderView alloc]
@@ -749,12 +1134,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         [_borderView setDark:dark];
         [_borderView setContentsScale:scale];
     }
-
-    bool instant = (!wasVisible || retarget || reduceMotion || primaryHeightChanged);
-    sm_spring_set_target(&_springX, targetFrame.origin.x, kSmFocusTravelSec, instant);
-    sm_spring_set_target(&_springY, targetFrame.origin.y, kSmFocusTravelSec, instant);
-    sm_spring_set_target(&_springW, targetFrame.size.width, kSmFocusTravelSec, instant);
-    sm_spring_set_target(&_springH, targetFrame.size.height, kSmFocusTravelSec, instant);
 
     if (snapAlpha) {
         _borderAlpha = 1.0;
@@ -770,8 +1149,11 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     }
 
     [self commitBorderVisuals];
-    [_borderPanel orderFrontRegardless];
-    return (!instant || fabs(_borderAlpha - _borderAlphaTarget) > 0.001) ? YES : NO;
+    [self orderBorderPanelBelowTarget:payload.borderWindowId];
+    if (targetChanged && _borderWindowId == payload.borderWindowId) {
+        [self scheduleBorderSettle];
+    }
+    return fabs(_borderAlpha - _borderAlphaTarget) > 0.001 ? YES : NO;
 }
 
 - (BOOL)applyDimsFromPayload:(SmFocusCuesPayload *)payload
@@ -785,7 +1167,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
     SmRect wantedScreensRaw[SM_OVERLAY_POOL];
     NSRect wantedFrames[SM_OVERLAY_POOL];
     uint32_t wantedCount = 0u;
-    NSMutableArray<NSData *> *missing = nil;
 
     for (SmFocusDimTarget *target in payload.dimmedDisplays) {
         NSData *idBytes = target.displayId;
@@ -795,10 +1176,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         CGDirectDisplayID nativeId = 0;
         NSScreen *screen = sm_focus_screen_for_uuid(idBytes, &nativeId);
         if (screen == nil) {
-            if (missing == nil) {
-                missing = [NSMutableArray array];
-            }
-            [missing addObject:idBytes];
             continue;
         }
         BOOL dup = NO;
@@ -822,7 +1199,6 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
         wantedCount++;
     }
 
-    _missingDims = missing;
 
     /* Stable slot assignment: keep already-assigned displays on their existing slot. */
     int32_t slotToWanted[SM_OVERLAY_POOL];
@@ -959,7 +1335,7 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 
 - (void)applyPayload:(SmFocusCuesPayload *)payload snapOnAppear:(BOOL)snapOnAppear {
     BOOL reduceMotion = payload.reduced || sm_overlay_reduce_motion();
-    BOOL dark = sm_focus_is_dark(NSApp != nil ? NSApp.effectiveAppearance : nil);
+    BOOL dark = sm_appearance_is_dark(NSApp != nil ? NSApp.effectiveAppearance : nil);
     double primaryHeight = sm_primary_screen_height();
 
     NSScreen *driverScreen = nil;
@@ -986,6 +1362,43 @@ static bool sm_focus_step_alpha(double *alpha, double target, double rate, doubl
 @end
 
 static SmFocusOverlayController *g_focus_overlay = nil;
+
+static void sm_focus_border_request_recheck(void) {
+    /* seq_cst store-then-exchange paired with clear-then-exchange below prevents lost wakes
+     * while keeping at most one recheck block queued on the main queue. */
+    atomic_store_explicit(&g_focus_border_recheck_pending, true, memory_order_seq_cst);
+    if (atomic_exchange_explicit(&g_focus_border_recheck_scheduled, true, memory_order_seq_cst)) {
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            atomic_store_explicit(&g_focus_border_recheck_scheduled, false, memory_order_seq_cst);
+            if (!atomic_exchange_explicit(
+                    &g_focus_border_recheck_pending, false, memory_order_seq_cst)) {
+                return;
+            }
+            if (g_focus_overlay != nil) {
+                [g_focus_overlay handleBorderFocusOrRaise];
+            }
+        }
+    });
+}
+
+void sm_focus_border_note_window_raised(uint32_t window_id) {
+    uint32_t active = atomic_load_explicit(&g_focus_border_target_wid, memory_order_acquire);
+    if (!sm_focus_should_notify_raise(active, window_id)) {
+        return;
+    }
+    sm_focus_border_request_recheck();
+}
+
+void sm_focus_border_note_app_focus(int32_t pid) {
+    int32_t active = atomic_load_explicit(&g_focus_border_owner_pid, memory_order_acquire);
+    if (!sm_focus_should_notify_app(active, pid)) {
+        return;
+    }
+    sm_focus_border_request_recheck();
+}
 
 int32_t spaceman_mac_focus_cues_apply(const uint8_t *data, uint64_t len) {
     if (!sm_is_main_thread()) {
@@ -1116,12 +1529,13 @@ NSView *sm_preview_build_focus_border(const uint8_t *payload, size_t len, CGSize
                 CGRectMake(rightX, localY, rightW, localH), NO, kSmFocusRadius)];
         }
 
-        [host.layer addSublayer:sm_focus_preview_mock_window(focusedRect, YES, kSmFocusRadius)];
-
+        CGRect ringRect = CGRectInset(focusedRect, -kSmFocusBorderWidth, -kSmFocusBorderWidth);
         CALayer *ring = sm_focus_make_ring_layer(YES, 2.0);
-        ring.frame = focusedRect;
-        ring.cornerRadius = MIN(kSmFocusRadius, MIN(localW, localH) * 0.5);
+        ring.frame = ringRect;
+        ring.cornerRadius = MIN(kSmFocusOuterRadius, MIN(ringRect.size.width, ringRect.size.height) * 0.5);
         [host.layer addSublayer:ring];
+
+        [host.layer addSublayer:sm_focus_preview_mock_window(focusedRect, YES, kSmFocusRadius)];
     }
     return host;
 }
@@ -1160,15 +1574,15 @@ static CALayer *sm_focus_preview_mock_display(CGRect frame, BOOL active, BOOL di
     CGRect leftRect = CGRectMake(pad, pad, leftW, usableH);
     CGRect rightRect = CGRectMake(pad + leftW + gap, pad, rightW, usableH);
 
-    [disp addSublayer:sm_focus_preview_mock_window(leftRect, active, 9.0)];
-    [disp addSublayer:sm_focus_preview_mock_window(rightRect, NO, 9.0)];
-
     if (showRing) {
+        CGRect ringRect = CGRectInset(leftRect, -kSmFocusBorderWidth, -kSmFocusBorderWidth);
         CALayer *ring = sm_focus_make_ring_layer(YES, 2.0);
-        ring.frame = leftRect;
-        ring.cornerRadius = 9.0;
+        ring.frame = ringRect;
+        ring.cornerRadius = MIN(9.0 + kSmFocusBorderWidth, MIN(ringRect.size.width, ringRect.size.height) * 0.5);
         [disp addSublayer:ring];
     }
+    [disp addSublayer:sm_focus_preview_mock_window(leftRect, active, 9.0)];
+    [disp addSublayer:sm_focus_preview_mock_window(rightRect, NO, 9.0)];
     if (dimmed) {
         CALayer *veil = sm_focus_make_dim_layer(2.0);
         veil.frame = CGRectMake(0.0, 0.0, frame.size.width, frame.size.height);
@@ -1211,7 +1625,7 @@ NSView *sm_preview_build_focus_dim(const uint8_t *payload, size_t len, CGSize si
 }
 
 /* ------------------------------------------------------------------------- */
-/* Pure test hook (zero windows, zero NSApp)                                 */
+/* Test hooks (never order a window onscreen; panel check uses defer:YES)    */
 /* ------------------------------------------------------------------------- */
 
 SM_TEST_HOOK int32_t spaceman_mac_test_focus_cues_decode(
@@ -1221,7 +1635,7 @@ SM_TEST_HOOK int32_t spaceman_mac_test_focus_cues_decode(
     if (payload == NULL && payload_len > 0) {
         return SM_ERR_INVALID;
     }
-    if (out_counts != NULL && out_cap < 3u) {
+    if (out_counts != NULL && out_cap < 4u) {
         return SM_ERR_BUFFER_TOO_SMALL;
     }
     @autoreleasepool {
@@ -1233,7 +1647,193 @@ SM_TEST_HOOK int32_t spaceman_mac_test_focus_cues_decode(
             out_counts[0] = decoded.reduced ? 1u : 0u;
             out_counts[1] = decoded.hasBorder ? 1u : 0u;
             out_counts[2] = (uint32_t)decoded.dimmedDisplays.count;
+            out_counts[3] = decoded.borderWindowId;
         }
         return SM_OK;
+    }
+}
+
+SM_TEST_HOOK uint32_t spaceman_mac_test_focus_border_rules(void) {
+    @autoreleasepool {
+        uint32_t bits = 0u;
+
+        NSRect normal = sm_focus_border_panel_rect((SmRect){ 100, 25, 600, 800 }, 900.0);
+        if (NSEqualRects(normal, NSMakeRect(98.0, 73.0, 604.0, 804.0))) {
+            bits |= 1u;
+        }
+
+        NSRect flush = sm_focus_border_panel_rect((SmRect){ 0, 25, 1440, 875 }, 900.0);
+        if (NSEqualRects(flush, NSMakeRect(-2.0, -2.0, 1444.0, 879.0))) {
+            bits |= 2u;
+        }
+
+        if (fabs(kSmFocusOuterRadius - 14.0) < 1e-6
+            && fabs(kSmFocusBorderWidth - 2.0) < 1e-6
+            && fabs(kSmFocusOuterRadius - (kSmFocusRadius + kSmFocusBorderWidth)) < 1e-6) {
+            bits |= 4u;
+        }
+
+        SmFocusCuesPayload *sample = [[SmFocusCuesPayload alloc] init];
+        sample.hasBorder = YES;
+        sample.borderDisplayId = [@"main" dataUsingEncoding:NSUTF8StringEncoding];
+        sample.borderScreen = (SmRect){ 0, 0, 1440, 900 };
+        sample.borderFrame = (SmRect){ 10, 40, 500, 400 };
+        sample.borderWindowId = 0u;
+        BOOL rejectsZero = !sm_focus_payload_wants_border(sample);
+        sample.borderWindowId = 42u;
+        BOOL acceptsLive = sm_focus_payload_wants_border(sample);
+        if (rejectsZero && acceptsLive) {
+            bits |= 8u;
+        }
+
+        if (sm_focus_layer_allowed(0)
+            && sm_focus_layer_allowed(3)
+            && sm_focus_layer_allowed(8)
+            && sm_focus_layer_allowed((int64_t)NSMainMenuWindowLevel - 1)
+            && !sm_focus_layer_allowed(-1)
+            && !sm_focus_layer_allowed((int64_t)NSMainMenuWindowLevel)
+            && !sm_focus_layer_allowed((int64_t)NSStatusWindowLevel)) {
+            bits |= 16u;
+        }
+
+        if ([NSThread isMainThread]) {
+            NSPanel *panel = sm_focus_border_panel_create(flush, NSNormalWindowLevel, YES);
+            NSRect constrainedNil = [panel constrainFrameRect:flush toScreen:nil];
+            NSPanel *floating = sm_focus_border_panel_create(normal, NSFloatingWindowLevel, YES);
+            if (panel != nil
+                && NSEqualRects(panel.frame, flush)
+                && NSEqualRects(constrainedNil, flush)
+                && !panel.floatingPanel
+                && panel.level == NSNormalWindowLevel
+                && panel.collectionBehavior == (NSWindowCollectionBehavior)SM_OVERLAY_COLLECTION_BEHAVIOR
+                && !panel.canBecomeKeyWindow
+                && !panel.canBecomeMainWindow
+                && panel.ignoresMouseEvents
+                && !panel.acceptsMouseMovedEvents
+                && !floating.floatingPanel
+                && floating.level == NSFloatingWindowLevel
+                && sm_focus_border_window_id() == 0u) {
+                bits |= 32u;
+            }
+        }
+
+        /* bit 6: front-to-back 3-state z-order relation (below, drifted, target missing). */
+        const uint32_t coveredAdjacent[4] = { 5u, 10u, 99u, 20u };
+        const uint32_t headAdjacent[3] = { 10u, 99u, 20u };
+        const uint32_t separated[3] = { 10u, 20u, 99u };
+        const uint32_t borderAbove[3] = { 99u, 10u, 20u };
+        const uint32_t targetLast[2] = { 99u, 10u };
+        const uint32_t onlyTarget[1] = { 10u };
+        const uint32_t missing[2] = { 20u, 99u };
+        const uint32_t zeroNext[2] = { 10u, 0u };
+        if (sm_focus_order_relation_ids(coveredAdjacent, 4u, 10u, 99u) == SM_FOCUS_ORDER_BELOW
+            && sm_focus_order_relation_ids(headAdjacent, 3u, 10u, 99u) == SM_FOCUS_ORDER_BELOW
+            && sm_focus_order_relation_ids(separated, 3u, 10u, 99u) == SM_FOCUS_ORDER_DRIFTED
+            && sm_focus_order_relation_ids(borderAbove, 3u, 10u, 99u) == SM_FOCUS_ORDER_DRIFTED
+            && sm_focus_order_relation_ids(targetLast, 2u, 10u, 99u) == SM_FOCUS_ORDER_DRIFTED
+            && sm_focus_order_relation_ids(onlyTarget, 1u, 10u, 99u) == SM_FOCUS_ORDER_DRIFTED
+            && sm_focus_order_relation_ids(missing, 2u, 10u, 99u) == SM_FOCUS_ORDER_TARGET_MISSING
+            && sm_focus_order_relation_ids(NULL, 2u, 10u, 99u) == SM_FOCUS_ORDER_TARGET_MISSING
+            && sm_focus_order_relation_ids(headAdjacent, 0u, 10u, 99u)
+                == SM_FOCUS_ORDER_TARGET_MISSING
+            && sm_focus_order_relation_ids(headAdjacent, 3u, 0u, 99u)
+                == SM_FOCUS_ORDER_TARGET_MISSING
+            && sm_focus_order_relation_ids(zeroNext, 2u, 10u, 0u) == SM_FOCUS_ORDER_DRIFTED
+            && sm_focus_order_relation_ids(headAdjacent, 3u, 10u, 10u)
+                == SM_FOCUS_ORDER_TARGET_MISSING) {
+            bits |= 64u;
+        }
+
+        /* bit 7: reorder decision covers skip, missing target, drift, level change, and guards. */
+        if (sm_focus_reorder_decision(true, false, 10u, 99u, true, 0, 0, SM_FOCUS_ORDER_BELOW)
+                == SM_FOCUS_REORDER_SKIP
+            && sm_focus_reorder_decision(true, false, 10u, 99u, true, 0, 0, SM_FOCUS_ORDER_DRIFTED)
+                == SM_FOCUS_REORDER_ORDER
+            && sm_focus_reorder_decision(
+                    true, false, 10u, 99u, true, 0, 0, SM_FOCUS_ORDER_TARGET_MISSING)
+                == SM_FOCUS_REORDER_TARGET_MISSING
+            && sm_focus_reorder_decision(true, false, 10u, 99u, true, 0, 3, SM_FOCUS_ORDER_BELOW)
+                == SM_FOCUS_REORDER_ORDER
+            && sm_focus_reorder_decision(true, false, 10u, 0u, true, 0, 0, SM_FOCUS_ORDER_DRIFTED)
+                == SM_FOCUS_REORDER_ORDER
+            && sm_focus_reorder_decision(true, false, 10u, 99u, false, 0, 0, SM_FOCUS_ORDER_DRIFTED)
+                == SM_FOCUS_REORDER_TARGET_MISSING
+            && sm_focus_reorder_decision(false, false, 10u, 99u, true, 0, 0, SM_FOCUS_ORDER_DRIFTED)
+                == SM_FOCUS_REORDER_SKIP
+            && sm_focus_reorder_decision(true, true, 10u, 99u, true, 0, 0, SM_FOCUS_ORDER_DRIFTED)
+                == SM_FOCUS_REORDER_SKIP
+            && sm_focus_reorder_decision(true, false, 0u, 99u, true, 0, 0, SM_FOCUS_ORDER_DRIFTED)
+                == SM_FOCUS_REORDER_SKIP
+            && sm_focus_reorder_decision(true, false, 10u, 10u, true, 0, 0, SM_FOCUS_ORDER_DRIFTED)
+                == SM_FOCUS_REORDER_SKIP) {
+            bits |= 128u;
+        }
+
+        /* bit 8: bounded settle schedule (50/150/400 ms cumulative), does not stop early when
+         * already below at 50 ms (so a late raise is caught at 150 ms), ignores stale generations,
+         * re-arms cleanly, and cancels cleanly. */
+        SmFocusSettleState settle = { 0u, 0u, false };
+        double d0 = sm_focus_settle_arm(&settle);
+        uint64_t g1 = settle.generation;
+        double d1 = -1.0;
+        double d2 = -1.0;
+        double d3 = -1.0;
+        double staleDelay = -1.0;
+        bool staleIgnored = !sm_focus_settle_fire(&settle, g1 - 1u, &staleDelay)
+            && staleDelay == 0.0;
+        bool f0 = sm_focus_settle_fire(&settle, g1, &d1);
+        /* Simulate [B, A, ring] at 50 ms (skip) then [A, B, ring] at 150 ms (order). */
+        bool skipAt50 = sm_focus_reorder_decision(
+                true, false, 10u, 99u, true, 0, 0, SM_FOCUS_ORDER_BELOW)
+            == SM_FOCUS_REORDER_SKIP;
+        bool f1 = sm_focus_settle_fire(&settle, g1, &d2);
+        bool orderAt150 = sm_focus_reorder_decision(
+                true, false, 10u, 99u, true, 0, 0, SM_FOCUS_ORDER_DRIFTED)
+            == SM_FOCUS_REORDER_ORDER;
+        bool f2 = sm_focus_settle_fire(&settle, g1, &d3);
+        bool doneAfter3 = !settle.active && !sm_focus_settle_fire(&settle, g1, &staleDelay);
+        double rearm0 = sm_focus_settle_arm(&settle);
+        uint64_t g2 = settle.generation;
+        double rearm1 = sm_focus_settle_arm(&settle);
+        uint64_t g3 = settle.generation;
+        bool oldRearmIgnored = !sm_focus_settle_fire(&settle, g2, &staleDelay);
+        sm_focus_settle_cancel(&settle);
+        bool cancelledIgnored = !settle.active && !sm_focus_settle_fire(&settle, g3, &staleDelay);
+        if (fabs(d0 - 0.050) < 1e-9
+            && f0 && fabs(d1 - 0.100) < 1e-9
+            && f1 && fabs(d2 - 0.250) < 1e-9
+            && f2 && d3 == 0.0
+            && fabs((d0 + d1 + d2) - 0.400) < 1e-9
+            && staleIgnored && skipAt50 && orderAt150 && doneAfter3
+            && fabs(rearm0 - 0.050) < 1e-9 && fabs(rearm1 - 0.050) < 1e-9
+            && oldRearmIgnored && cancelledIgnored) {
+            bits |= 256u;
+        }
+
+        /* bit 9: raise/app-focus notification filters ignore inactive, zero, and unrelated IDs
+         * without scheduling main-queue work when no border is active. */
+        bool filtersOk = sm_focus_should_notify_raise(42u, 42u)
+            && !sm_focus_should_notify_raise(42u, 43u)
+            && !sm_focus_should_notify_raise(0u, 42u)
+            && !sm_focus_should_notify_raise(0u, 0u)
+            && sm_focus_should_notify_app(123, 123)
+            && !sm_focus_should_notify_app(123, 456)
+            && !sm_focus_should_notify_app(0, 123)
+            && !sm_focus_should_notify_app(0, 0)
+            && !sm_focus_should_notify_app(-1, -1);
+        if (atomic_load_explicit(&g_focus_border_target_wid, memory_order_acquire) == 0u
+            && atomic_load_explicit(&g_focus_border_owner_pid, memory_order_acquire) == 0) {
+            sm_focus_border_note_window_raised(42u);
+            sm_focus_border_note_app_focus(123);
+            filtersOk = filtersOk
+                && !atomic_load_explicit(&g_focus_border_recheck_pending, memory_order_acquire)
+                && !atomic_load_explicit(&g_focus_border_recheck_scheduled, memory_order_acquire);
+        } else {
+            filtersOk = false;
+        }
+        if (filtersOk) {
+            bits |= 512u;
+        }
+        return bits;
     }
 }

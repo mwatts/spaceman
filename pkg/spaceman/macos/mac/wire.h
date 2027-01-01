@@ -148,6 +148,16 @@ static inline void sm_buf_put_u32(SmBuf *b, uint32_t v) {
     sm_buf_put_bytes(b, raw, 4);
 }
 
+static inline void sm_buf_patch_u32(SmBuf *b, size_t offset, uint32_t value) {
+    if (b->oom || offset > b->len || b->len - offset < 4u) {
+        return;
+    }
+    b->data[offset + 0] = (uint8_t)(value & 0xffu);
+    b->data[offset + 1] = (uint8_t)((value >> 8) & 0xffu);
+    b->data[offset + 2] = (uint8_t)((value >> 16) & 0xffu);
+    b->data[offset + 3] = (uint8_t)((value >> 24) & 0xffu);
+}
+
 static inline void sm_buf_put_u64(SmBuf *b, uint64_t v) {
     uint8_t raw[8] = {
         (uint8_t)(v & 0xffu),
@@ -415,6 +425,15 @@ static inline uint8_t sm_read_u8_ok(SmReader *r, bool *ok) {
         *ok = false;
     }
     return v;
+}
+
+static inline bool sm_read_bool_ok(SmReader *r, bool *ok) {
+    uint8_t v = sm_read_u8_ok(r, ok);
+    if (*ok && v > 1u) {
+        *ok = false;
+        return false;
+    }
+    return *ok && v == 1u;
 }
 
 static inline uint16_t sm_read_u16_ok(SmReader *r, bool *ok) {

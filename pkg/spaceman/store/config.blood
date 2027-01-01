@@ -85,9 +85,9 @@ priv fn parse_config_for_path(path: str, source: str) -> spaceman.config.Config 
     }
 }
 
-priv fn decode_config_utf8(shown: str, bytes: Vec<u8>) -> str fails { Error } {
+priv fn decode_config_utf8(shown: str, bytes: [u8]) -> str fails { Error } {
     try {
-        std.text.from_utf8(bytes)?
+        std.text.from_utf8_slice(bytes)?
     } catch {
         std.Malformed { .. } => fail Error {
             kind: .Invalid
@@ -96,14 +96,26 @@ priv fn decode_config_utf8(shown: str, bytes: Vec<u8>) -> str fails { Error } {
     }
 }
 
+priv fn read_required_config_bytes(
+    path: std.path.OsPath,
+    shown: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let maybe_bytes = try {
+        read_optional_bytes_os(path, shown)?
+    } catch {
+        error => fail Error { kind: .Read, message: "failed to read $shown: ${format_os_error(error)}" }
+    }
+    let .Some(bytes) = move maybe_bytes else {
+        let missing = std.sys.io(.NotFound, shown)
+        fail Error { kind: .Read, message: "failed to read $shown: ${format_os_error(missing)}" }
+    }
+    bytes
+}
+
 /// Reads and parses a `config.toml` file at UTF-8 `path`.
 pub fn load_config_at(path: str) -> spaceman.config.Config needs { std.sys.Fs } fails { Error } {
-    let bytes = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        error => fail Error { kind: .Read, message: "failed to read $path: ${format_os_error(error)}" }
-    }
-    let source = decode_config_utf8(path, bytes)?
+    let bytes = read_required_config_bytes(std.path.OsPath.from_str(path), path)?
+    let source = decode_config_utf8(path, bytes.view_of())?
     parse_config_for_path(path, source)?
 }
 
@@ -112,12 +124,8 @@ pub fn load_config_os_at(
     path: std.path.OsPath,
 ) -> spaceman.config.Config needs { std.sys.Fs } fails { Error } {
     let shown = path.to_str_lossy()
-    let bytes = try {
-        std.sys.Fs.read_os(path)?
-    } catch {
-        error => fail Error { kind: .Read, message: "failed to read $shown: ${format_os_error(error)}" }
-    }
-    let source = decode_config_utf8(shown, bytes)?
+    let bytes = read_required_config_bytes(path, shown)?
+    let source = decode_config_utf8(shown, bytes.view_of())?
     parse_config_for_path(shown, source)?
 }
 
@@ -144,7 +152,7 @@ pub fn read_config_source_at(path: str) -> Option<str> needs { std.sys.Fs } fail
     let .Some(bytes) = move maybe_bytes else {
         return .None
     }
-    .Some(decode_config_utf8(path, bytes)?)
+    .Some(decode_config_utf8(path, bytes.view_of())?)
 }
 
 @derive(Copy, Eq)
@@ -157,16 +165,16 @@ priv enum ConfigWritePolicy {
 /// [`write_config_atomic`], preserving the symlink-depth message encoded in `error.path` and
 /// otherwise delegating to [`format_os_error`].
 pub fn format_config_error(error: std.sys.IoError) -> str {
-    if error.kind is .Invalid && std.text.starts_with(error.path, SYMLINK_DEPTH_PREFIX) {
+    if error.kind is .Invalid && error.path.starts_with(SYMLINK_DEPTH_PREFIX) {
         return error.path.clone()
     }
     format_os_error(error)
 }
 
-priv fn apply_config_edit_with_policy(
+priv fn edit_config_locked(
     path: str,
-    edit: spaceman.config.Edit,
     policy: ConfigWritePolicy,
+    transform: (str, spaceman.config.Config) -> std.Result<spaceman.config.EditedConfig, Error>,
 ) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
     let lock = try {
         ConfigLock.acquire(path)?
@@ -176,20 +184,19 @@ priv fn apply_config_edit_with_policy(
     defer ConfigLock.release(move lock)
 
     let maybe_source = read_config_source_at(path)?
-    let (source, was_missing) = match move maybe_source {
+    let (source, parsed, was_missing) = match move maybe_source {
         .Some(text) => {
             // Validate the existing file up front so invalid configs fail with the oracle's
             // `<path>: <error>` message rather than being edited or reported as a write refusal.
-            let _ = parse_config_for_path(path, text)?
-            (text, false)
+            let config = parse_config_for_path(path, text)?
+            (text, config, false)
         }
-        .None => ("version = 1\n", true)
+        .None => ("version = 1\n", spaceman.config.Config.default(), true)
     }
 
-    let edited = try {
-        spaceman.config.apply_edit(source, edit)?
-    } catch {
-        error => fail Error { kind: .Invalid, message: error.to_str() }
+    let edited = match transform(source, parsed) {
+        .Ok(result) => result
+        .Err(error) => fail error
     }
     if edited.changed || policy is .Always {
         let rendered_bytes = std.bytes.of_str(edited.source)
@@ -206,6 +213,20 @@ priv fn apply_config_edit_with_policy(
     edited
 }
 
+priv fn apply_config_edit_with_policy(
+    path: str,
+    edit: spaceman.config.Edit,
+    policy: ConfigWritePolicy,
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
+    edit_config_locked(path, policy) { source, _ =>
+        try {
+            .Ok(spaceman.config.apply_edit(source, edit)?)
+        } catch {
+            error => .Err(Error { kind: .Invalid, message: error.to_str() })
+        }
+    }?
+}
+
 /// Atomically applies `edit` to `path` under an exclusive `ConfigLock`, preserving comments and
 /// formatting via `spaceman.config.apply_edit`. Invalid existing files are rejected up front with
 /// `<path>: <error>` and never overwritten; writes happen only when the rendered TOML changes.
@@ -216,6 +237,29 @@ pub fn apply_config_edit_at(
     apply_config_edit_with_policy(path, edit, .IfChanged)?
 }
 
+/// Atomically validates the freshly-read `Config` at `path` under an exclusive `ConfigLock` and,
+/// when `validate` returns `.Ok(())`, applies `edit` via `spaceman.config.apply_edit`.
+///
+/// When `validate` returns `.Err(message)`, the file is left untouched and this fails with
+/// `Error { kind: .Invalid, message }`. Invalid existing files are rejected up front with
+/// `<path>: <error>` before `validate` runs; writes happen only when the rendered TOML changes.
+pub fn apply_validated_config_edit_at(
+    path: str,
+    edit: spaceman.config.Edit,
+    validate: (spaceman.config.Config) -> std.Result<(), str>,
+) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
+    edit_config_locked(path, .IfChanged) { source, config =>
+        match validate(config) {
+            .Err(message) => .Err(Error { kind: .Invalid, message })
+            .Ok(()) => try {
+                .Ok(spaceman.config.apply_edit(source, edit)?)
+            } catch {
+                error => .Err(Error { kind: .Invalid, message: error.to_str() })
+            }
+        }
+    }?
+}
+
 priv fn has_bundle_id(bundles: [str], candidate: str) -> bool {
     for existing in bundles {
         if spaceman.same_bundle_id(existing, candidate) {
@@ -223,6 +267,53 @@ priv fn has_bundle_id(bundles: [str], candidate: str) -> bool {
         }
     }
     false
+}
+
+priv fn apply_absent_rules_to_source(
+    source: str,
+    config: spaceman.config.Config,
+    rules: [spaceman.OnboardingRule],
+) -> std.Result<spaceman.config.EditedConfig, Error> {
+    let current_source = source.clone()
+    let current_config = config.clone()
+    let existing = match try spaceman.config.inspect_rules(current_source) {
+        .Ok(found) => found
+        .Err(error) => return .Err(Error { kind: .Invalid, message: error.to_str() })
+    }
+    let inserted: Vec<str> = []
+    let changed = false
+    for rule in rules {
+        if spaceman.config.app_wide_rule(existing.view_of(), rule.bundle_id).is_some()
+            || has_bundle_id(inserted.view_of(), rule.bundle_id)
+        {
+            continue
+        }
+        let edit = spaceman.config.Edit.SetAppWideRule {
+            bundle_id: rule.bundle_id.clone()
+            action: .Some(rule.action())
+        }
+        let edited = match try spaceman.config.apply_edit(current_source, edit) {
+            .Ok(result) => result
+            .Err(error) => return .Err(Error { kind: .Invalid, message: error.to_str() })
+        }
+        if edited.changed {
+            changed = true
+        }
+        match move edited {
+            spaceman.config.EditedConfig { source: next_source, config: next_config, .. } => {
+                current_source = move next_source
+                current_config = move next_config
+            }
+        }
+        inserted.push(rule.bundle_id.clone())
+    }
+    let revision = spaceman.config.source_revision(current_source)
+    .Ok(spaceman.config.EditedConfig {
+        source: move current_source
+        config: move current_config
+        revision
+        changed
+    })
 }
 
 /// Atomically inserts each `float` or `tile` rule in `rules` whose `bundle_id` has no existing
@@ -236,85 +327,9 @@ pub fn apply_absent_app_wide_rules_at(
     path: str,
     rules: [spaceman.OnboardingRule],
 ) -> spaceman.config.EditedConfig needs { std.sys.Fs } fails { Error } {
-    let lock = try {
-        ConfigLock.acquire(path)?
-    } catch {
-        error => fail Error { kind: .Lock, message: "failed to lock $path: ${format_config_error(error)}" }
-    }
-    defer ConfigLock.release(move lock)
-
-    let maybe_source = read_config_source_at(path)?
-    let (current_source, current_config, was_missing) = match move maybe_source {
-        .Some(text) => {
-            // Validate the existing file up front so invalid configs fail with the oracle's
-            // `<path>: <error>` message rather than being edited or reported as a write refusal.
-            let parsed = parse_config_for_path(path, text)?
-            (text, parsed, false)
-        }
-        .None => ("version = 1\n", spaceman.config.Config.default(), true)
-    }
-
-    let existing = try {
-        spaceman.config.inspect_rules(current_source)?
-    } catch {
-        error => fail Error { kind: .Invalid, message: error.to_str() }
-    }
-    let inserted: Vec<str> = []
-    let changed = false
-    for rule in rules {
-        if spaceman.config.app_wide_rule(existing.view_of(), rule.bundle_id).is_some()
-            || has_bundle_id(inserted.view_of(), rule.bundle_id)
-        {
-            continue
-        }
-        let action = rule.action()
-        let edit = spaceman.config.Edit.SetAppWideRule {
-            bundle_id: rule.bundle_id.clone()
-            action: .Some(action)
-        }
-        let edited = try {
-            spaceman.config.apply_edit(current_source, edit)?
-        } catch {
-            error => fail Error { kind: .Invalid, message: error.to_str() }
-        }
-        if edited.changed {
-            changed = true
-        }
-        match move edited {
-            spaceman.config.EditedConfig { source: next_source, config: next_config, .. } => {
-                current_source = move next_source
-                current_config = move next_config
-            }
-        }
-        inserted.push(rule.bundle_id.clone())
-    }
-
-    if changed {
-        let rendered_bytes = std.bytes.of_str(current_source)
-        try {
-            write_config_atomic(path, rendered_bytes)?
-        } catch {
-            error => fail Error { kind: .Write, message: "failed to write $path: ${format_config_error(error)}" }
-        }
-        let revision = spaceman.config.source_revision(current_source)
-        return spaceman.config.EditedConfig {
-            source: move current_source
-            config: move current_config
-            revision
-            changed: true
-        }
-    }
-    let revision = if was_missing {
-        spaceman.config.MISSING_CONFIG_REVISION
-    } else {
-        spaceman.config.source_revision(current_source)
-    }
-    spaceman.config.EditedConfig {
-        source: move current_source
-        config: move current_config
-        revision
-        changed: false
-    }
+    edit_config_locked(path, .IfChanged) { source, config =>
+        apply_absent_rules_to_source(source, config, rules)
+    }?
 }
 
 /// Atomically updates `workspace`'s display assignment in `path` under an exclusive `ConfigLock`,

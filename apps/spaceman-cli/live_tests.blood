@@ -227,6 +227,65 @@ test "hud ANSI frame renders displays, tiles, focus marker, and directional targ
     assert rendered == expected
 }
 
+test "hud ANSI frame renders real DebugSnapshot.to_json_str output without fallbacks" {
+    let app_one = spaceman.AppInstanceId { pid: 101, launched_at: 10 }
+    let app_two = spaceman.AppInstanceId { pid: 202, launched_at: 20 }
+    let app_three = spaceman.AppInstanceId { pid: 303, launched_at: 30 }
+    let win_one = spaceman.PhysicalWindowId { app: app_one, window_id: 11 }
+    let win_two = spaceman.PhysicalWindowId { app: app_two, window_id: 12 }
+    let win_three = spaceman.PhysicalWindowId { app: app_three, window_id: 13 }
+    let ws_one = spaceman.WorkspaceId.one()
+    let ws_d = spaceman.WorkspaceId.named('D')?
+    let main_frame = spaceman.Rect.new(0, 25, 1440, 875)
+    let side_frame = spaceman.Rect.new(1440, 0, 1080, 1920)
+    let left_tile = spaceman.Rect.new(0, 25, 720, 875)
+    let right_tile = spaceman.Rect.new(720, 25, 720, 875)
+    let snapshot = spaceman.runtime.DebugSnapshot {
+        frontmost: .Some(app_one)
+        focused: .Some(win_one)
+        active_workspaces: [ws_one, ws_d]
+        displays: [
+            spaceman.runtime.DebugSnapshot.Display {
+                id: "main-1"
+                name: "Primary"
+                frame: main_frame
+                workspace: ws_one
+                axis: .Horizontal
+                fullscreen_layout: false
+                layout: [left_tile, right_tile]
+            },
+            spaceman.runtime.DebugSnapshot.Display {
+                id: "side-2"
+                name: "Portrait"
+                frame: side_frame
+                workspace: ws_d
+                axis: .Vertical
+                fullscreen_layout: false
+                layout: [side_frame]
+            },
+        ]
+        tiles: [
+            spaceman.NavigationTile { window: win_one, frame: left_tile, workspace: ws_one },
+            spaceman.NavigationTile { window: win_two, frame: right_tile, workspace: ws_one },
+            spaceman.NavigationTile { window: win_three, frame: side_frame, workspace: ws_d },
+        ]
+        floating: []
+        parking_exempt: []
+        targets: spaceman.runtime.DebugSnapshot.Targets {
+            left: .None
+            down: .None
+            up: .None
+            right: .Some(win_two)
+        }
+    }
+    let parsed = std.json.Value.parse(snapshot.to_json_str())?
+    let rendered = render_hud_frame(parsed)
+    assert !rendered.contains("unknown")
+    assert !rendered.contains("Display")
+    let expected = "\u{001b}[2J\u{001b}[HSpaceman HUD  (Ctrl-C to close)\n\nPrimary  workspace 1  horizontal  @ 0,25 1440x875\n  * window 11 (pid 101)  0,25 720x875\n    window 12 (pid 202)  720,25 720x875\n\nPortrait  workspace D  vertical  @ 1440,0 1080x1920\n    window 13 (pid 303)  1440,0 1080x1920\n\nDirectional targets:\n   left: none\n   down: none\n     up: none\n  right: window 12 (pid 202)\n"
+    assert rendered == expected
+}
+
 test "doctor secure input formatting matches oracle and appends live section when empty" {
     assert format_secure_input(spaceman.macos.SecureInputState {
         enabled: false
@@ -373,7 +432,7 @@ test "ctl subscribe streams ndjson cleanly on EOF and EPIPE with no trailing bla
             let active = move server
             let deadline = std.sys.Clock.now() + 2_000_000_000u64
             while active.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
-                let _ = try active.poll_once(.Some(50u64))
+                match try active.poll_once(.Some(50u64)) { .Ok(_) | .Err(_) => {} }
             }
             active.publish_state("{\"version\":1,\"n\":1}")
             active.publish_state("{\"version\":1,\"n\":2}")
@@ -390,11 +449,109 @@ test "ctl subscribe streams ndjson cleanly on EOF and EPIPE with no trailing bla
             let client = fork { run_subscribe_broken_pipe(sock) }
             let deadline = std.sys.Clock.now() + 2_000_000_000u64
             while server2.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
-                let _ = try server2.poll_once(.Some(50u64))
+                match try server2.poll_once(.Some(50u64)) { .Ok(_) | .Err(_) => {} }
             }
             server2.publish_state("{\"version\":1,\"n\":1}")
             std.tasks.Task.join_ok(move client)
         }
         assert piped == .Ok(())
     }
+}
+
+test "ctl subscribe watch_sink exits promptly when a real FIFO pipe reader closes while idle" {
+    // On Linux, closing the last reader of a named FIFO emits `EPOLLERR` on the write end,
+    // matching an anonymous `pipe(2)`. On macOS, XNU `kqueue` emits `EV_EOF` for anonymous
+    // `pipe(2)` and `socketpair(2)` (covered by `control_tests.blood`) but not for named FIFOs,
+    // which can be reopened; Blood v0.0.27 has no public `pipe(2)` API without `extern service`.
+    if !std.os.linux() {
+        return
+    }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemProcess,
+        std.sys.Unix.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let tmp = open_cli_socket_temp_dir("sm-fp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fifo = std.path.join(tmp.path(), "out.fifo")
+        let mkfifo_cmd = std.sys.Command {
+            program: "mkfifo",
+            args: [fifo.clone()],
+            cwd: "",
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        }
+        let mkfifo_out = std.sys.run_bytes(mkfifo_cmd, 0)?
+        assert mkfifo_out.status is .Code { code } && code == 0
+
+        let sock = std.path.join(tmp.path(), spaceman.control.SOCKET_FILE)
+        let server = spaceman.control.Server.listen_at(sock)?
+        defer spaceman.control.Server.shutdown(move server)
+
+        let opened: std.Result<spaceman.control.Subscription, spaceman.control.Error> = scope {
+            let client = fork { try spaceman.control.subscribe_at(sock, 2_000u64) }
+            let deadline = std.sys.Clock.now() + 2_000_000_000u64
+            while server.active_subscribers() == 0u64 && std.sys.Clock.now() < deadline {
+                match try server.poll_once(.Some(50u64)) { .Ok(_) | .Err(_) => {} }
+            }
+            std.tasks.Task.join_ok(move client)
+        }
+        let sub = match move opened {
+            .Ok(active) => move active
+            .Err(error) => fail error
+        }
+        {
+            let active = move sub
+            defer spaceman.control.Subscription.close(move active)
+            let read_fd = std.sys.Fs.open(fifo, .ReadNonBlock)?
+            let write_fd = match try std.sys.Fs.open(fifo, .WriteOnly) {
+                .Ok(fd) => move fd
+                .Err(error) => {
+                    std.sys.Fs.close_quiet(move read_fd)
+                    fail error
+                }
+            }
+            defer std.sys.Fs.close_quiet(move write_fd)
+            spaceman.control.Subscription.watch_sink(mut active, write_fd.borrow().raw_fd())
+
+            server.publish_state("{\"version\":1,\"n\":1}")
+            server.flush_writes(250u64)
+            let first = try spaceman.control.Subscription.next_line(mut active, .Some(2_000u64))
+            // Drain the initial edge-triggered writable wake while the FIFO stays open.
+            let idle = try spaceman.control.Subscription.next_line(mut active, .Some(30u64))
+            // Close the FIFO read end with zero further server events sent.
+            std.sys.Fs.close_quiet(move read_fd)
+            let second = try spaceman.control.Subscription.next_line(mut active, .Some(2_000u64))
+
+            assert first == .Ok(.Some("{\"version\":1,\"n\":1}"))
+            assert idle.err() is .Some(spaceman.control.Error { kind: .Timeout, .. })
+            assert second == .Ok(.None)
+        }
+
+        let drop_deadline = std.sys.Clock.now() + 2_000_000_000u64
+        while server.active_subscribers() > 0u64 && std.sys.Clock.now() < drop_deadline {
+            match try server.poll_once(.Some(50u64)) { .Ok(_) | .Err(_) => {} }
+        }
+        assert server.active_subscribers() == 0u64
+    }
+}
+
+test "cli: restore-command-tab falls back only when agent is unreachable, busy, or stopping" {
+    assert restore_command_tab_should_fallback(spaceman.control.Error { kind: .Io, message: "io" })
+    assert restore_command_tab_should_fallback(spaceman.control.Error { kind: .Timeout, message: "timeout" })
+    assert restore_command_tab_should_fallback(spaceman.control.Error { kind: .Busy, message: "busy" })
+    assert restore_command_tab_should_fallback(spaceman.control.Error { kind: .Framing, message: "eof" })
+    assert restore_command_tab_should_fallback(spaceman.control.Error {
+        kind: .Remote
+        message: spaceman.runtime.CONTROL_STOPPING_MESSAGE
+    })
+    assert !restore_command_tab_should_fallback(spaceman.control.Error { kind: .Parse, message: "bad" })
+    assert !restore_command_tab_should_fallback(spaceman.control.Error { kind: .Remote, message: "refused" })
 }

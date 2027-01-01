@@ -364,9 +364,15 @@ test "brand_new_install_on_us_layout_leaves_option_default_without_writing_confi
 }
 
 test "existing_install_state_markers_including_journal_prevent_first_run_modifier_seeding" {
+    assert FIRST_RUN_MARKERS.len() == 8
+    assert sample_store_has_marker(ONBOARDING_COMPLETE_FILE)
+    assert sample_store_has_marker(ONBOARDING_STEP_FILE)
+    assert sample_store_has_marker(PAUSED_AFTER_SKIP_FILE)
+    assert sample_store_has_marker(WORKSPACE_STATE_FILE)
+    assert sample_store_has_marker(PARKED_WINDOWS_FILE)
+    assert sample_store_has_marker(WINDOW_MEMORY_FILE)
     assert sample_store_has_marker(spaceman.JOURNAL_FILE)
     assert sample_store_has_marker(spaceman.ROTATED_JOURNAL_FILE)
-    assert sample_store_has_marker(PAUSED_AFTER_SKIP_FILE)
 
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         for marker in FIRST_RUN_MARKERS {
@@ -1185,7 +1191,7 @@ test "append_journal_handles_aliased_rotated_path_and_reports_open_as_write" {
             return
         }
         assert open_err.kind == .Write
-        assert std.text.starts_with(open_err.message, "failed to write journal: ")
+        assert open_err.message.starts_with("failed to write journal: ")
     }
 }
 
@@ -1229,6 +1235,134 @@ test "read_journal_from_tails_incrementally_and_keeps_offset_on_truncation" {
         assert truncated.lines.is_empty()
         assert truncated.skipped == 0
         assert truncated.offset == second.offset
+    }
+}
+
+test "oversized_state_and_journal_reads_fail_closed_without_wiping_parked_windows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.Log.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-store-cap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let parked_path = std.path.join(tmp.path(), "parked-windows.json")
+        std.sys.write_text(parked_path, "[]")?
+        {
+            let fd = std.sys.Fs.open(parked_path, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_STATE_FILE_BYTES + 1)?
+        }
+        match try load_parked_at(parked_path) {
+            .Err(error) => { assert error.kind == .Read }
+            .Ok(_) => { assert false }
+        }
+        assert std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(parked_path))?.len
+            == MAX_STATE_FILE_BYTES + 1
+
+        let journal_path = std.path.join(tmp.path(), spaceman.JOURNAL_FILE)
+        std.sys.write_text(journal_path, "")?
+        {
+            let fd = std.sys.Fs.open(journal_path, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_STATE_FILE_BYTES + 1)?
+        }
+        match try read_journal_from(journal_path, 0) {
+            .Err(error) => { assert error.kind == .Read }
+            .Ok(_) => { assert false }
+        }
+        let at_end = read_journal_from(journal_path, MAX_STATE_FILE_BYTES + 1)?
+        assert at_end.lines.is_empty()
+        assert at_end.offset == MAX_STATE_FILE_BYTES + 1
+    }
+}
+
+test "bounded_readers_reject_oversized_directory_and_non_regular_files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-store-bounded")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // Oversized regular files (sparse via truncate).
+        let big_config = std.path.join(dir, "big.toml")
+        std.sys.write_text(big_config, "version = 1\n")?
+        {
+            let fd = std.sys.Fs.open(big_config, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_STATE_FILE_BYTES + 1)?
+        }
+        let expected_big = format_os_error(std.sys.io(.Other { code: std.os.EFBIG }, big_config))
+        assert (try load_config_at(big_config)).err() == .Some(Error {
+            kind: .Read
+            message: "failed to read $big_config: $expected_big"
+        })
+        assert (try load_config_os_at(std.path.OsPath.from_str(big_config))).err() == .Some(Error {
+            kind: .Read
+            message: "failed to read $big_config: $expected_big"
+        })
+        assert read_command_tab_marker_at(big_config).is_none()
+
+        let big_step_dir = std.path.join(dir, "big-step")
+        std.sys.Fs.make_dir_all(big_step_dir)?
+        let big_step = onboarding_step_path_at(big_step_dir)
+        std.sys.write_text(big_step, "setup")?
+        {
+            let fd = std.sys.Fs.open(big_step, .Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, MAX_STATE_FILE_BYTES + 1)?
+        }
+        assert read_onboarding_step_at(big_step_dir).is_none()
+
+        // Directories preserve exact EISDIR error formatting on config and journal reads.
+        let sub_dir = std.path.join(dir, "as-dir")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        let expected_dir = format_os_error(std.sys.io(.IsDir, sub_dir))
+        assert (try load_config_at(sub_dir)).err() == .Some(Error {
+            kind: .Read
+            message: "failed to read $sub_dir: $expected_dir"
+        })
+        assert (try load_config_os_at(std.path.OsPath.from_str(sub_dir))).err() == .Some(Error {
+            kind: .Read
+            message: "failed to read $sub_dir: $expected_dir"
+        })
+        assert (try read_journal_from(sub_dir, 0)).err() == .Some(Error {
+            kind: .Read
+            message: "failed to read $sub_dir: $expected_dir"
+        })
+        assert read_command_tab_marker_at(sub_dir).is_none()
+
+        let dir_step_root = std.path.join(dir, "dir-step")
+        std.sys.Fs.make_dir_all(onboarding_step_path_at(dir_step_root))?
+        assert read_onboarding_step_at(dir_step_root).is_none()
+
+        // Non-regular character device (/dev/null) is rejected cleanly.
+        let dev_null = "/dev/null"
+        let expected_invalid = format_os_error(std.sys.io(.Invalid, dev_null))
+        assert (try load_config_at(dev_null)).err() == .Some(Error {
+            kind: .Read
+            message: "failed to read $dev_null: $expected_invalid"
+        })
+        assert (try load_config_os_at(std.path.OsPath.from_str(dev_null))).err() == .Some(Error {
+            kind: .Read
+            message: "failed to read $dev_null: $expected_invalid"
+        })
+        assert (try read_journal_from(dev_null, 0)).err() == .Some(Error {
+            kind: .Read
+            message: "failed to read $dev_null: $expected_invalid"
+        })
+        assert read_command_tab_marker_at(dev_null).is_none()
+
+        let dev_step_root = std.path.join(dir, "dev-step")
+        std.sys.Fs.make_dir_all(dev_step_root)?
+        std.sys.Fs.symlink(dev_null, onboarding_step_path_at(dev_step_root))?
+        assert read_onboarding_step_at(dev_step_root).is_none()
+
+        // Symlink to a directory on paused-after-update is refused and unlinked without touching
+        // the target directory.
+        let target_dir = std.path.join(dir, "target-dir")
+        std.sys.Fs.make_dir_all(target_dir)?
+        let update_marker = std.path.join(dir, PAUSED_AFTER_UPDATE_FILE)
+        std.sys.Fs.symlink(target_dir, update_marker)?
+        assert !take_paused_after_update_at(dir, "0.4.0-beta.2")
+        assert (try std.sys.Fs.lstat(update_marker)) is .Err(missing) && missing.kind is .NotFound
+        assert std.sys.Fs.lstat(target_dir)?.kind is .Dir
     }
 }
 
@@ -1484,4 +1618,130 @@ test "format_os_error_matches_rust_display" {
         "Connection refused (os error 111)"
     }
     assert format_os_error(std.sys.io_of(std.os.ECONNREFUSED, "/tmp/sock")) == expected_refused
+}
+
+test "resolve_dev_paths_refuses_symlink_loops_and_allows_dangling_dev_paths" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-dev-paths-loop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let home = std.path.join(root, "home")
+        std.sys.Fs.make_dir_all(home)?
+
+        // Normal default dev paths succeed.
+        let normal = resolve_dev_paths("spaceman-dev", .Some(home.clone()), .None, .None)?
+        assert normal.support_dir == std.path.join(home, DEV_SUPPORT_SUFFIX)
+        assert !normal.support_overridden
+        assert !normal.config_overridden
+
+        // Symlink loop `a -> b -> a`.
+        let loop_a = std.path.join(root, "loop-a")
+        let loop_b = std.path.join(root, "loop-b")
+        std.sys.Fs.symlink(loop_b, loop_a)?
+        std.sys.Fs.symlink(loop_a, loop_b)?
+
+        // Loop in SPACEMAN_APPLICATION_SUPPORT fails closed with `.IsolationRefused`.
+        let bad_support = try resolve_dev_paths(
+            "spaceman-dev",
+            .Some(home.clone()),
+            .Some(loop_a.clone()),
+            .None,
+        )
+        assert bad_support.err() is .Some(DevPaths.Error { kind: .IsolationRefused, .. })
+
+        // Loop in SPACEMAN_CONFIG fails closed with `.IsolationRefused`.
+        let bad_config = try resolve_dev_paths(
+            "spaceman-dev",
+            .Some(home.clone()),
+            .None,
+            .Some(std.path.join(loop_a, "config.toml")),
+        )
+        assert bad_config.err() is .Some(DevPaths.Error { kind: .IsolationRefused, .. })
+
+        // Loop in a parent component of live Application Support fails closed even with a clean
+        // SPACEMAN_APPLICATION_SUPPORT override.
+        let loop_home = std.path.join(root, "loop-home")
+        std.sys.Fs.make_dir_all(loop_home)?
+        std.sys.Fs.symlink(loop_a, std.path.join(loop_home, "Library"))?
+        let clean_support = std.path.join(root, "clean-dev")
+        let bad_live = try resolve_dev_paths(
+            "spaceman-dev",
+            .Some(loop_home),
+            .Some(clean_support),
+            .None,
+        )
+        assert bad_live.err() is .Some(DevPaths.Error { kind: .IsolationRefused, .. })
+
+        // Dangling non-loop symlinks outside live Application Support still succeed.
+        let dangling_support = std.path.join(root, "dangling-support")
+        let dangling_config = std.path.join(root, "dangling-config.toml")
+        std.sys.Fs.symlink(std.path.join(root, "missing-support"), dangling_support)?
+        std.sys.Fs.symlink(std.path.join(root, "missing-config.toml"), dangling_config)?
+        let dangling = resolve_dev_paths(
+            "spaceman-dev",
+            .Some(home),
+            .Some(dangling_support.clone()),
+            .Some(dangling_config.clone()),
+        )?
+        assert dangling.support_dir == dangling_support
+        assert dangling.config == dangling_config
+    }
+}
+
+test "apply_validated_config_edit_at_rejects_under_lock_without_writing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("spaceman-validated-edit")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "config.toml")
+        let initial = "version = 1\n[shortcuts.bindings]\n\"ctrl+alt+b\" = \"move-direction left\"\n"
+        write_config_atomic(path, std.bytes.of_str(initial))?
+
+        // Validator observes the freshly-read on-disk config and refuses without modifying it.
+        let refused = try apply_validated_config_edit_at(
+            path,
+            .SetHud { state: .Off },
+            { config =>
+                if config.shortcuts().bindings.len() == 1u64 {
+                    .Err("shortcut already bound")
+                } else {
+                    .Ok(())
+                }
+            },
+        )
+        match refused {
+            .Err(error) => {
+                assert error.kind is .Invalid
+                assert error.message == "shortcut already bound"
+            }
+            .Ok(_) => assert false
+        }
+        assert read_config_source_at(path)? == .Some(initial.clone())
+
+        // Passing validator applies and writes the edit.
+        let applied = apply_validated_config_edit_at(
+            path,
+            .SetHud { state: .Off },
+            { _ => .Ok(()) },
+        )?
+        assert applied.changed
+        assert !applied.config.hud()
+
+        // Invalid existing TOML fails up front before `validate` runs.
+        let broken = "not valid toml [[[\n"
+        write_config_atomic(path, std.bytes.of_str(broken))?
+        let invalid = try apply_validated_config_edit_at(
+            path,
+            .SetHud { state: .On },
+            { _ => .Err("validator should not run") },
+        )
+        match invalid {
+            .Err(error) => {
+                assert error.kind is .Invalid
+                assert error.message != "validator should not run"
+                assert error.message.starts_with("$path:")
+            }
+            .Ok(_) => assert false
+        }
+        assert read_config_source_at(path)? == .Some(broken)
+    }
 }

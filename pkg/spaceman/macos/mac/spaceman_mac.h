@@ -4,7 +4,7 @@
  * asynchronous OS and UI signals push into a mutex-protected framed event ring (plus a
  * sticky atomic bitmask) and wake the Blood-owned AppKit main loop.
  *
- * Blood v0.0.26 `extern service` parameter lowering (64-bit Darwin):
+ * Blood v0.0.27 `extern service` parameter lowering (64-bit Darwin):
  *   - `x: S`       -> `const S *`
  *   - `mut x: S`   -> `S *`
  *   - `move x: S`  -> `S` (by value; unused here in favor of `const S *`)
@@ -208,6 +208,8 @@ extern "C" {
 #define SM_STICKY_DISPLAYS_CHANGED     (1u << 8)
 #define SM_STICKY_SWIPE_TAP_DISABLED   (1u << 9)
 #define SM_STICKY_SESSION_LOCKED       (1u << 10)
+#define SM_STICKY_POWER_OFF            (1u << 11)
+#define SM_STICKY_SPACE_GESTURE        (1u << 12)
 
 /* Framed record header in `poll_events`: `{ u16 kind, u16 flags, u32 len, u8 payload[len] }`. */
 #define SM_EVENT_HEADER_SIZE      8u
@@ -429,7 +431,7 @@ extern "C" {
 #define SM_SETTINGS_UPDATE_CHECKING      3u
 #define SM_SETTINGS_UPDATE_UP_TO_DATE    4u
 #define SM_SETTINGS_UPDATE_DOWNLOADING   5u
-#define SM_SETTINGS_UPDATE_READY         6u  /* requires update_version */
+#define SM_SETTINGS_UPDATE_READY         6u  /* requires update_version; optional update_detail */
 #define SM_SETTINGS_UPDATE_DOWNLOAD      7u  /* requires update_version */
 #define SM_SETTINGS_UPDATE_INSTALLING    8u
 #define SM_SETTINGS_UPDATE_NEEDS_REOPEN  9u  /* requires update_version; optional update_detail */
@@ -663,8 +665,9 @@ int32_t spaceman_mac_poll_events(SmPollHeader *header, uint8_t *out, uint64_t ou
 void spaceman_mac_terminate_allow_next(void);
 void spaceman_mac_terminate_reply(uint8_t should_terminate);
 void spaceman_mac_terminate_cancel(void);
-/* Last-resort `_exit(code)` after closing `control.sock` and flushing `state_writer`
- * when the worker remains wedged past the 15 s + 5 s quit restore deadline. */
+/* Last-resort `_exit(code)` when the worker remains wedged past the 15 s + 5 s
+ * quit restore deadline. Does not flush or close state itself; the caller must
+ * close `control.sock` and flush `state_writer` before calling. */
 void spaceman_mac_force_exit(int32_t code);
 int32_t spaceman_mac_bundle_id(uint8_t *out, uint64_t out_cap, uint64_t *out_len);
 int32_t spaceman_mac_bundle_path(uint8_t *out, uint64_t out_cap, uint64_t *out_len);
@@ -681,6 +684,8 @@ int32_t spaceman_mac_reveal_file(const uint8_t *path, uint64_t path_len);
 uint8_t spaceman_mac_reduce_motion(void);
 void spaceman_mac_install_stop_signals(void);
 uint8_t spaceman_mac_stop_requested(void);
+/* Resolves a display name for `bundle_id`, falling back to its last dot-separated
+ * component. Returns SM_ERR_NOT_FOUND only for empty or trailing-dot bundle IDs. */
 int32_t spaceman_mac_app_name(
     const uint8_t *bundle_id, uint64_t bundle_id_len,
     uint8_t *out, uint64_t out_cap, uint64_t *out_len
@@ -695,6 +700,11 @@ int32_t spaceman_mac_events_start(void);
 void spaceman_mac_events_stop(void);
 void spaceman_mac_events_refresh_apps(void);
 void spaceman_mac_events_invalidate(void);
+/* Posts a title-free, plist-safe JSON v1 object on `NSDistributedNotificationCenter`
+ * (`anomaly.spaceman.workspace-changed` for the release bundle, or
+ * `anomaly.spaceman.blood-dev.workspace-changed` for dev and unbundled binaries) in the current
+ * user session with `deliverImmediately:YES` (#1076). Main thread only; rejects `null` values. */
+int32_t spaceman_mac_post_workspace_changed(const uint8_t *json, uint64_t json_len);
 
 /* ------------------------------------------------------------------------- */
 /* 3. Hotkeys, keyboard layout & input taps (`MainNative`, main thread only) */
@@ -794,6 +804,9 @@ void spaceman_mac_cancel_open_menus(void);
  * 64 KiB batched rotation and STDERR_FILENO re-dup2). Returns 1 if handled (redirected file or
  * TTY initialized via spaceman_mac_redirect_stderr), else 0 so callers fall back to file I/O. */
 uint8_t spaceman_mac_log_write(const uint8_t *bytes, uint64_t len);
+/* Writes a `[secs.mmm] `-prefixed log line (caller includes trailing newline) through the
+ * mutex-guarded redirected log sink when initialized; drops silently otherwise. */
+void spaceman_mac_log_stamped(const uint8_t *bytes, uint64_t len);
 uint64_t spaceman_mac_now_ns(void);
 void spaceman_mac_sleep_ms(uint64_t ms);
 void spaceman_mac_cancel_set(uint8_t cancelled);
@@ -807,15 +820,16 @@ uint8_t spaceman_mac_displays_asleep(void);
 int32_t spaceman_mac_display_topology(SmTopology *out);
 uint8_t spaceman_mac_screen_locked(void);
 void spaceman_mac_space_times(SmSpaceTimes *out);
-void spaceman_mac_note_space_gesture(void);
 /* Cheap enabled-only Secure Event Input check (no IOKit or proc_pidpath lookup). */
 uint8_t spaceman_mac_secure_input_enabled(void);
 int32_t spaceman_mac_secure_input(uint8_t *out, uint64_t out_cap, uint64_t *out_len);
 /* Returns -1 when either SkyLight symbol is unavailable, 1 when both
  * Command-Tab (1) and Command-Shift-Tab (2) are enabled, else 0. */
 int32_t spaceman_mac_command_tab_enabled(void);
-/* Returns SM_OK (set ok, reads on), SM_RESTORE_READBACK_OFF (set ok, reads off),
- * SM_ERR_UNAVAILABLE (SkyLight missing), or SM_ERR_FAILED (sets *out_hotkey and *out_cg_error). */
+/* Attempts both Command-Tab (1) and Command-Shift-Tab (2) independently before returning the
+ * first failure. Returns SM_OK (both set and read on), SM_RESTORE_READBACK_OFF (both set, first
+ * hotkey still reading off written to *out_hotkey with *out_cg_error = 0), SM_ERR_UNAVAILABLE
+ * (SkyLight missing), or SM_ERR_FAILED (sets *out_hotkey and *out_cg_error for first failure). */
 int32_t spaceman_mac_restore_command_tab(uint32_t *out_hotkey, int32_t *out_cg_error);
 /* Returns 1 iff `0 < pid <= INT32_MAX` and `kill((pid_t)pid, 0) == 0`, else 0. */
 uint8_t spaceman_mac_process_alive(uint32_t pid);

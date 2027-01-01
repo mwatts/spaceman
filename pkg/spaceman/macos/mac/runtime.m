@@ -9,6 +9,7 @@
 #endif
 
 #import "internal.h"
+#include "spaceman_mac_test.h"
 #include <Carbon/Carbon.h>
 
 #include <crt_externs.h>
@@ -113,7 +114,9 @@ static const char *sm_cached_main_bundle_id(void) {
     static char *cached = NULL;
     dispatch_once(&once, ^{
         @autoreleasepool {
-            NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+            /* `sm_enclosing_bundle_id` uses an independent `dispatch_once` that never
+             * calls back into `sm_cached_main_bundle_id` or `sm_is_own_bundle_id`. */
+            NSString *bid = sm_enclosing_bundle_id();
             const char *utf8 = bid.UTF8String;
             if (utf8 != NULL && utf8[0] != '\0') {
                 cached = strdup(utf8);
@@ -133,6 +136,54 @@ bool sm_is_own_bundle_id(const char *bundle_id) {
     }
     const char *main_id = sm_cached_main_bundle_id();
     return main_id != NULL && strcmp(bundle_id, main_id) == 0;
+}
+
+bool sm_is_valid_utf8(const uint8_t *bytes, size_t len) {
+    if (bytes == NULL) {
+        return len == 0;
+    }
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = bytes[i];
+        if (b0 < 0x80u) {
+            i += 1;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= len || (bytes[i + 1] & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= len) {
+                return false;
+            }
+            uint8_t b1 = bytes[i + 1];
+            uint8_t b2 = bytes[i + 2];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) {
+                return false;
+            }
+            i += 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= len) {
+                return false;
+            }
+            uint8_t b1 = bytes[i + 1];
+            uint8_t b2 = bytes[i + 2];
+            uint8_t b3 = bytes[i + 3];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) {
+                return false;
+            }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -311,7 +362,7 @@ void spaceman_mac_discard_pending(void) {
 
 /* Only quit/termination sticky bits interrupt an idle pump immediately; AX, display, frontmost,
  * and Space sticky bits coalesce onto the 25 ms tick, matching the oracle's NSTimer loop. */
-#define SM_STICKY_URGENT_MASK (SM_STICKY_TERMINATE | SM_STICKY_SIGNAL_QUIT)
+#define SM_STICKY_URGENT_MASK (SM_STICKY_TERMINATE | SM_STICKY_SIGNAL_QUIT | SM_STICKY_POWER_OFF)
 
 /* Main-thread only. Posts an application-defined wake event when `NSApp` is ready. */
 static bool sm_post_app_event(short subtype) {
@@ -477,12 +528,11 @@ static void sm_ring_evict_non_priority(size_t need) {
     }
 }
 
-bool sm_event_push(
+/* Caller holds `g_ring_mutex` and has already validated `len <= SM_EVENT_MAX_PAYLOAD`
+ * and `(len == 0 || payload != NULL)`. Does not wake the main loop. */
+static bool sm_event_push_locked(
     uint16_t kind, uint16_t flags, const void *payload, uint32_t len, bool priority
 ) {
-    if (len > SM_EVENT_MAX_PAYLOAD || (len > 0 && payload == NULL)) {
-        return false;
-    }
     const size_t meta_len = SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE;
     const size_t slot_len = meta_len + (size_t)len;
     const size_t limit = priority ? SM_RING_CAP : SM_RING_NORMAL_LIMIT;
@@ -498,21 +548,62 @@ bool sm_event_push(
     meta[7] = (uint8_t)((len >> 16) & 0xffu);
     meta[8] = (uint8_t)((len >> 24) & 0xffu);
 
-    pthread_mutex_lock(&g_ring_mutex);
     if (g_ring_used + slot_len > limit) {
         size_t need = (g_ring_used + slot_len) - limit;
         sm_ring_evict_non_priority(need);
     }
     if (g_ring_used + slot_len > limit) {
         sm_ring_inc_dropped();
-        pthread_mutex_unlock(&g_ring_mutex);
         return false;
     }
     sm_ring_write_tail(meta, meta_len);
     if (len > 0) {
         sm_ring_write_tail((const uint8_t *)payload, (size_t)len);
     }
+    return true;
+}
+
+/* Caller holds `g_ring_mutex`. Rejects NULL non-empty payloads without counting a drop,
+ * increments `g_ring_dropped` (and sets `*out_oversized`) when `len > SM_EVENT_MAX_PAYLOAD`,
+ * and otherwise delegates to `sm_event_push_locked`. Does not log or wake the main loop. */
+static bool sm_event_push_checked_locked(
+    uint16_t kind, uint16_t flags, const void *payload, uint32_t len, bool priority,
+    bool *out_oversized
+) {
+    if (out_oversized != NULL) {
+        *out_oversized = false;
+    }
+    if (len > 0 && payload == NULL) {
+        return false;
+    }
+    if (len > SM_EVENT_MAX_PAYLOAD) {
+        sm_ring_inc_dropped();
+        if (out_oversized != NULL) {
+            *out_oversized = true;
+        }
+        return false;
+    }
+    return sm_event_push_locked(kind, flags, payload, len, priority);
+}
+
+bool sm_event_push(
+    uint16_t kind, uint16_t flags, const void *payload, uint32_t len, bool priority
+) {
+    if (len > 0 && payload == NULL) {
+        return false;
+    }
+
+    bool oversized = false;
+    pthread_mutex_lock(&g_ring_mutex);
+    bool pushed = sm_event_push_checked_locked(kind, flags, payload, len, priority, &oversized);
     pthread_mutex_unlock(&g_ring_mutex);
+    if (oversized) {
+        sm_log("spaceman: dropped oversized event kind=%u bytes=%u", (unsigned)kind, (unsigned)len);
+        return false;
+    }
+    if (!pushed) {
+        return false;
+    }
 
     sm_wake_main();
     return true;
@@ -713,47 +804,70 @@ int32_t spaceman_mac_redirect_stderr(const uint8_t *path, uint64_t path_len) {
     return SM_OK;
 }
 
-static void sm_log_write_locked(const char *bytes, size_t len) {
-    sm_log_write_all(STDERR_FILENO, bytes, len);
-    if (g_log_fd < 0 || g_log_path == NULL) {
+typedef struct SmLogState {
+    const char *path;
+    int fd;
+    int sink_fd;
+    uint64_t unchecked;
+    uint64_t limit;
+    uint64_t check_every;
+} SmLogState;
+
+static void sm_log_write_state(SmLogState *state, const char *bytes, size_t len) {
+    sm_log_write_all(state->sink_fd, bytes, len);
+    if (state->fd < 0 || state->path == NULL) {
         return;
     }
-    if (UINT64_MAX - g_log_unchecked < (uint64_t)len) {
-        g_log_unchecked = UINT64_MAX;
+    if (UINT64_MAX - state->unchecked < (uint64_t)len) {
+        state->unchecked = UINT64_MAX;
     } else {
-        g_log_unchecked += (uint64_t)len;
+        state->unchecked += (uint64_t)len;
     }
-    if (g_log_unchecked < SM_LOG_CHECK_EVERY) {
+    if (state->unchecked < state->check_every) {
         return;
     }
-    g_log_unchecked = 0;
+    state->unchecked = 0;
     struct stat st;
-    if (fstat(g_log_fd, &st) != 0
+    if (fstat(state->fd, &st) != 0
         || st.st_size <= 0
-        || (uint64_t)st.st_size <= SM_LOG_LIMIT) {
+        || (uint64_t)st.st_size <= state->limit) {
         return;
     }
     struct stat path_st;
-    bool path_exists = (stat(g_log_path, &path_st) == 0);
+    bool path_exists = (stat(state->path, &path_st) == 0);
     bool same_inode = path_exists && path_st.st_dev == st.st_dev && path_st.st_ino == st.st_ino;
-    bool ready_for_fresh = !same_inode || sm_log_move_aside(g_log_path);
-    int fresh = ready_for_fresh ? sm_log_open(g_log_path) : -1;
-    if (ready_for_fresh && fresh >= 0 && dup2(fresh, STDERR_FILENO) >= 0) {
-        if (g_log_fd != STDERR_FILENO) {
-            (void)close(g_log_fd);
+    bool ready_for_fresh = !same_inode || sm_log_move_aside(state->path);
+    int fresh = ready_for_fresh ? sm_log_open(state->path) : -1;
+    if (ready_for_fresh && fresh >= 0 && dup2(fresh, state->sink_fd) >= 0) {
+        if (state->fd != state->sink_fd) {
+            (void)close(state->fd);
         }
-        g_log_fd = fresh;
+        state->fd = fresh;
     } else {
-        if (fresh >= 0 && fresh != STDERR_FILENO) {
+        if (fresh >= 0 && fresh != state->sink_fd) {
             (void)close(fresh);
         }
-        if (!ready_for_fresh || (uint64_t)st.st_size > 2u * SM_LOG_LIMIT) {
-            /* Truncate in place when rename failed (still `g_log_path`), or once a moved-aside
-             * `agent.log.prev` exceeds `2 * SM_LOG_LIMIT` so a transient reopen failure keeps
+        if (!ready_for_fresh || (uint64_t)st.st_size - state->limit > state->limit) {
+            /* Truncate in place when rename failed (still `state->path`), or once a moved-aside
+             * `agent.log.prev` exceeds `2 * state->limit` so a transient reopen failure keeps
              * `agent.log.prev` while a sustained failure cannot grow without bound. */
-            (void)ftruncate(g_log_fd, 0);
+            (void)ftruncate(state->fd, 0);
         }
     }
+}
+
+static void sm_log_write_locked(const char *bytes, size_t len) {
+    SmLogState state = {
+        .path = g_log_path,
+        .fd = g_log_fd,
+        .sink_fd = STDERR_FILENO,
+        .unchecked = g_log_unchecked,
+        .limit = SM_LOG_LIMIT,
+        .check_every = SM_LOG_CHECK_EVERY,
+    };
+    sm_log_write_state(&state, bytes, len);
+    g_log_fd = state.fd;
+    g_log_unchecked = state.unchecked;
 }
 
 uint8_t spaceman_mac_log_write(const uint8_t *bytes, uint64_t len) {
@@ -767,6 +881,35 @@ uint8_t spaceman_mac_log_write(const uint8_t *bytes, uint64_t len) {
     }
     pthread_mutex_unlock(&g_log_mutex);
     return 1u;
+}
+
+void spaceman_mac_log_stamped(const uint8_t *bytes, uint64_t len) {
+    if (bytes == NULL || len == 0) {
+        return;
+    }
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) != 0) {
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+    }
+    long long secs = tv.tv_sec >= 0 ? (long long)tv.tv_sec : 0;
+    int millis = tv.tv_usec >= 0 ? (int)(tv.tv_usec / 1000) : 0;
+    char buf[SM_LOG_STACK_BYTES];
+    int prefix_len = snprintf(buf, sizeof(buf), "[%lld.%03d] ", secs, millis);
+    if (prefix_len < 0 || (size_t)prefix_len >= sizeof(buf)) {
+        return;
+    }
+    pthread_mutex_lock(&g_log_mutex);
+    if (g_log_fd >= 0 || g_log_tty) {
+        if (len <= sizeof(buf) - (size_t)prefix_len) {
+            memcpy(buf + (size_t)prefix_len, bytes, (size_t)len);
+            sm_log_write_locked(buf, (size_t)prefix_len + (size_t)len);
+        } else {
+            sm_log_write_locked(buf, (size_t)prefix_len);
+            sm_log_write_locked((const char *)bytes, (size_t)len);
+        }
+    }
+    pthread_mutex_unlock(&g_log_mutex);
 }
 
 void sm_log(const char *fmt, ...) {
@@ -931,12 +1074,35 @@ static SmTermGate g_term_gate = SM_TERM_IDLE;
 static NSAppleEventManagerSuspensionID g_quit_suspensions[8];
 static size_t g_quit_suspension_count = 0;
 
+static bool sm_term_gate_request(SmTermGate *gate) {
+    if (*gate == SM_TERM_IDLE) {
+        *gate = SM_TERM_PENDING;
+        return true;
+    }
+    return false;
+}
+
+static void sm_term_gate_reply(SmTermGate *gate, bool allow) {
+    if (allow) {
+        *gate = SM_TERM_ALLOWED;
+    } else if (*gate == SM_TERM_PENDING) {
+        *gate = SM_TERM_IDLE;
+    }
+}
+
+static bool sm_term_gate_cancel(SmTermGate *gate) {
+    if (*gate == SM_TERM_PENDING) {
+        *gate = SM_TERM_IDLE;
+        return true;
+    }
+    return false;
+}
+
 static void sm_request_terminate_on_main(void) {
     sm_status_item_cancel_tracking();
     sm_hud_cancel_menu_tracking();
     sm_settings_cancel_tracking();
-    if (g_term_gate == SM_TERM_IDLE) {
-        g_term_gate = SM_TERM_PENDING;
+    if (sm_term_gate_request(&g_term_gate)) {
         sm_sticky_set(SM_STICKY_TERMINATE);
     }
 }
@@ -1027,6 +1193,10 @@ static void sm_resume_quit_apple_events(bool allow) {
             }
             size_t len = strlen(utf8);
             if (len > SM_EVENT_MAX_PAYLOAD - 4u) {
+                pthread_mutex_lock(&g_ring_mutex);
+                sm_ring_inc_dropped();
+                pthread_mutex_unlock(&g_ring_mutex);
+                sm_log("spaceman: dropped oversized open-url event bytes=%zu", len);
                 continue;
             }
             uint8_t payload[SM_EVENT_MAX_PAYLOAD];
@@ -1174,6 +1344,27 @@ static void sm_pump_timer_fired(CFRunLoopTimerRef timer, void *info) {
     sm_wake_main();
 }
 
+typedef enum SmPumpWait {
+    SM_PUMP_WAIT_IMMEDIATE = 0,
+    SM_PUMP_WAIT_DIRECT = 1,
+    SM_PUMP_WAIT_COALESCED = 2,
+} SmPumpWait;
+
+static SmPumpWait sm_pump_wait_mode(
+    bool was_woken,
+    uint32_t timeout_ms,
+    uint32_t tolerance_ms,
+    uint32_t sticky
+) {
+    if (was_woken || timeout_ms == 0 || (sticky & SM_STICKY_URGENT_MASK) != 0) {
+        return SM_PUMP_WAIT_IMMEDIATE;
+    }
+    if (tolerance_ms >= SM_PUMP_TIMER_MIN_TOLERANCE_MS) {
+        return SM_PUMP_WAIT_COALESCED;
+    }
+    return SM_PUMP_WAIT_DIRECT;
+}
+
 int32_t spaceman_mac_pump(uint32_t timeout_ms, uint32_t tolerance_ms) {
     if (!sm_is_main_thread()) {
         return SM_ERR_MAIN_THREAD;
@@ -1184,14 +1375,12 @@ int32_t spaceman_mac_pump(uint32_t timeout_ms, uint32_t tolerance_ms) {
     @autoreleasepool {
         bool was_woken = atomic_exchange_explicit(&g_wake_pending, false, memory_order_acq_rel);
         uint32_t sticky = atomic_load_explicit(&g_sticky_bits, memory_order_acquire);
-        bool immediate = was_woken
-            || timeout_ms == 0
-            || (sticky & SM_STICKY_URGENT_MASK) != 0;
+        SmPumpWait wait_mode = sm_pump_wait_mode(was_woken, timeout_ms, tolerance_ms, sticky);
         bool armed_timer = false;
         NSDate *until = nil;
-        if (immediate) {
+        if (wait_mode == SM_PUMP_WAIT_IMMEDIATE) {
             until = [NSDate distantPast];
-        } else if (tolerance_ms >= SM_PUMP_TIMER_MIN_TOLERANCE_MS) {
+        } else if (wait_mode == SM_PUMP_WAIT_COALESCED) {
             CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
             if (g_pump_timer == NULL) {
                 g_pump_timer = CFRunLoopTimerCreate(
@@ -1279,11 +1468,7 @@ void spaceman_mac_terminate_reply(uint8_t should_terminate) {
     }
     @autoreleasepool {
         bool allow = (should_terminate != 0);
-        if (allow) {
-            g_term_gate = SM_TERM_ALLOWED;
-        } else if (g_term_gate == SM_TERM_PENDING) {
-            g_term_gate = SM_TERM_IDLE;
-        }
+        sm_term_gate_reply(&g_term_gate, allow);
         sm_resume_quit_apple_events(allow);
     }
 }
@@ -1292,8 +1477,7 @@ void spaceman_mac_terminate_cancel(void) {
     if (!sm_is_main_thread()) {
         return;
     }
-    if (g_term_gate == SM_TERM_PENDING) {
-        g_term_gate = SM_TERM_IDLE;
+    if (sm_term_gate_cancel(&g_term_gate)) {
         @autoreleasepool {
             sm_resume_quit_apple_events(false);
         }
@@ -1349,6 +1533,20 @@ static NSBundle *sm_enclosing_bundle(void) {
         }
     }
     return NSBundle.mainBundle;
+}
+
+NSString *sm_enclosing_bundle_id(void) {
+    static dispatch_once_t once;
+    static NSString *cached = nil;
+    dispatch_once(&once, ^{
+        @autoreleasepool {
+            NSString *bid = sm_enclosing_bundle().bundleIdentifier;
+            if (bid.length > 0) {
+                cached = [bid copy];
+            }
+        }
+    });
+    return cached;
 }
 
 int32_t spaceman_mac_bundle_id(uint8_t *out, uint64_t out_cap, uint64_t *out_len) {
@@ -1536,6 +1734,9 @@ int32_t spaceman_mac_reveal_file(const uint8_t *path, uint64_t path_len) {
 }
 
 uint8_t spaceman_mac_reduce_motion(void) {
+    if (!sm_is_main_thread()) {
+        return 0u;
+    }
     @autoreleasepool {
         return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1u : 0u;
     }
@@ -1640,4 +1841,651 @@ uint8_t spaceman_mac_launch_application(const uint8_t *bundle_id, uint64_t bundl
         }
     });
     return 1u;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Test hooks (`runtime.m`)                                                  */
+/* ------------------------------------------------------------------------- */
+
+static bool sm_test_bytes_all_zero(const uint8_t *data, size_t len) {
+    const volatile uint8_t *p = (const volatile uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        if (p[i] != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool sm_test_ring_slot_matches(
+    size_t offset, uint8_t expect_prio, uint16_t expect_kind, uint8_t expect_first_byte
+) {
+    const size_t meta_len = SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE;
+    if (offset + meta_len + 1u > g_ring_used) {
+        return false;
+    }
+    uint8_t head[SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE + 1u];
+    sm_ring_read_at(offset, head, sizeof(head));
+    uint16_t kind = (uint16_t)head[1] | (uint16_t)((uint16_t)head[2] << 8);
+    return head[0] == expect_prio && kind == expect_kind && head[meta_len] == expect_first_byte;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_runtime_ring_and_pending(void) {
+    const size_t meta_len = SM_RING_SLOT_PREFIX + SM_EVENT_HEADER_SIZE;
+    const size_t slot_len = 4096u;
+    const uint32_t payload_len = (uint32_t)(slot_len - meta_len);
+    const size_t normal_slots = SM_RING_NORMAL_LIMIT / slot_len;
+    const size_t reserve_slots = SM_RING_PRIORITY_RESERVE / slot_len;
+    const size_t total_slots = SM_RING_CAP / slot_len;
+
+    if (payload_len > SM_EVENT_MAX_PAYLOAD
+        || normal_slots * slot_len != SM_RING_NORMAL_LIMIT
+        || reserve_slots * slot_len != SM_RING_PRIORITY_RESERVE
+        || total_slots != normal_slots + reserve_slots
+        || reserve_slots != 8u) {
+        return 1;
+    }
+
+    uint8_t *saved_data = (uint8_t *)malloc(SM_RING_CAP);
+    uint8_t *fill = (uint8_t *)malloc((size_t)SM_EVENT_MAX_PAYLOAD + 1u);
+    if (saved_data == NULL || fill == NULL) {
+        free(saved_data);
+        free(fill);
+        return 2;
+    }
+    memset(fill, 0x5Au, (size_t)SM_EVENT_MAX_PAYLOAD + 1u);
+
+    int32_t fail = 0;
+    pthread_mutex_lock(&g_ring_mutex);
+    size_t saved_head = g_ring_head;
+    size_t saved_used = g_ring_used;
+    uint32_t saved_dropped = g_ring_dropped;
+    memcpy(saved_data, g_ring_data, SM_RING_CAP);
+
+    /* A. Normal fill up to SM_RING_NORMAL_LIMIT + fast-path FIFO eviction. */
+    g_ring_head = 0;
+    g_ring_used = 0;
+    g_ring_dropped = 0;
+    for (size_t i = 0; i < normal_slots; i++) {
+        fill[0] = (uint8_t)(i & 0xffu);
+        if (!sm_event_push_locked((uint16_t)(100u + i), 0u, fill, payload_len, false)) {
+            fail = 3;
+            goto restore_ring;
+        }
+    }
+    if (g_ring_used != SM_RING_NORMAL_LIMIT || g_ring_dropped != 0u) {
+        fail = 4;
+        goto restore_ring;
+    }
+    fill[0] = 0xEEu;
+    if (!sm_event_push_locked(200u, 0u, fill, payload_len, false)
+        || g_ring_used != SM_RING_NORMAL_LIMIT
+        || g_ring_dropped != 1u
+        || g_ring_head != slot_len
+        || !sm_test_ring_slot_matches(0u, 0u, 101u, 1u)
+        || !sm_test_ring_slot_matches((normal_slots - 1u) * slot_len, 0u, 200u, 0xEEu)) {
+        fail = 5;
+        goto restore_ring;
+    }
+
+    /* B. 32 KiB priority reserve accepts priority records without evicting normal ones,
+     * and rejects normal records once priority records fill SM_RING_NORMAL_LIMIT. */
+    for (size_t i = 0; i < reserve_slots; i++) {
+        fill[0] = (uint8_t)(0x80u + i);
+        if (!sm_event_push_locked((uint16_t)(300u + i), 0u, fill, payload_len, true)) {
+            fail = 6;
+            goto restore_ring;
+        }
+    }
+    if (g_ring_used != SM_RING_CAP || g_ring_dropped != 1u) {
+        fail = 7;
+        goto restore_ring;
+    }
+
+    g_ring_head = 0;
+    g_ring_used = 0;
+    g_ring_dropped = 0;
+    for (size_t i = 0; i < normal_slots; i++) {
+        fill[0] = 0x11u;
+        if (!sm_event_push_locked((uint16_t)(400u + i), 0u, fill, payload_len, true)) {
+            fail = 8;
+            goto restore_ring;
+        }
+    }
+    if (sm_event_push_locked(500u, 0u, fill, payload_len, false)
+        || g_ring_used != SM_RING_NORMAL_LIMIT
+        || g_ring_dropped != 1u) {
+        fail = 9;
+        goto restore_ring;
+    }
+    for (size_t i = 0; i < reserve_slots; i++) {
+        if (!sm_event_push_locked((uint16_t)(400u + normal_slots + i), 0u, fill, payload_len, true)) {
+            fail = 10;
+            goto restore_ring;
+        }
+    }
+    if (sm_event_push_locked(501u, 0u, fill, payload_len, true)
+        || g_ring_used != SM_RING_CAP
+        || g_ring_dropped != 2u) {
+        fail = 11;
+        goto restore_ring;
+    }
+
+    /* C. Slow-path compaction with wrapped head: priority at head, two normal records behind. */
+    g_ring_head = slot_len;
+    g_ring_used = 0;
+    g_ring_dropped = 0;
+    fill[0] = 0xA1u;
+    if (!sm_event_push_locked(600u, 0u, fill, payload_len, true)) {
+        fail = 12;
+        goto restore_ring;
+    }
+    fill[0] = 0xB1u;
+    if (!sm_event_push_locked(601u, 0u, fill, payload_len, false)) {
+        fail = 13;
+        goto restore_ring;
+    }
+    fill[0] = 0xB2u;
+    if (!sm_event_push_locked(602u, 0u, fill, payload_len, false)) {
+        fail = 14;
+        goto restore_ring;
+    }
+    for (size_t i = 0; i < total_slots - 3u; i++) {
+        fill[0] = 0xC0u;
+        if (!sm_event_push_locked((uint16_t)(603u + i), 0u, fill, payload_len, true)) {
+            fail = 15;
+            goto restore_ring;
+        }
+    }
+    fill[0] = 0xD1u;
+    if (!sm_event_push_locked(700u, 0u, fill, payload_len, true)
+        || g_ring_dropped != 1u
+        || g_ring_head != 0u
+        || g_ring_used != SM_RING_CAP
+        || !sm_test_ring_slot_matches(0u, 1u, 600u, 0xA1u)
+        || !sm_test_ring_slot_matches(slot_len, 0u, 602u, 0xB2u)
+        || !sm_test_ring_slot_matches(2u * slot_len, 1u, 603u, 0xC0u)
+        || !sm_test_ring_slot_matches((total_slots - 1u) * slot_len, 1u, 700u, 0xD1u)) {
+        fail = 16;
+        goto restore_ring;
+    }
+    fill[0] = 0xD2u;
+    if (!sm_event_push_locked(701u, 0u, fill, payload_len, true)
+        || g_ring_dropped != 2u
+        || g_ring_head != 0u
+        || g_ring_used != SM_RING_CAP
+        || !sm_test_ring_slot_matches(0u, 1u, 600u, 0xA1u)
+        || !sm_test_ring_slot_matches(slot_len, 1u, 603u, 0xC0u)
+        || !sm_test_ring_slot_matches((total_slots - 1u) * slot_len, 1u, 701u, 0xD2u)) {
+        fail = 17;
+        goto restore_ring;
+    }
+
+    /* D. Oversized event increments `g_ring_dropped`; NULL non-empty payload is rejected
+     * without counting a drop (checked under `g_ring_mutex` so the ring stays isolated and
+     * no stray line is written to stderr). */
+    g_ring_head = 0;
+    g_ring_used = 0;
+    g_ring_dropped = 0;
+    bool was_oversized = false;
+    bool null_oversized = true;
+    bool null_big_oversized = true;
+    bool oversized_ok = sm_event_push_checked_locked(
+        999u, 0u, fill, SM_EVENT_MAX_PAYLOAD + 1u, true, &was_oversized
+    );
+    bool null_ok = sm_event_push_checked_locked(998u, 0u, NULL, 16u, false, &null_oversized);
+    bool null_big_ok = sm_event_push_checked_locked(
+        997u, 0u, NULL, SM_EVENT_MAX_PAYLOAD + 1u, true, &null_big_oversized
+    );
+    if (oversized_ok || !was_oversized
+        || null_ok || null_oversized
+        || null_big_ok || null_big_oversized
+        || g_ring_dropped != 1u || g_ring_used != 0u) {
+        fail = 18;
+    }
+
+restore_ring:
+    memcpy(g_ring_data, saved_data, SM_RING_CAP);
+    g_ring_head = saved_head;
+    g_ring_used = saved_used;
+    g_ring_dropped = saved_dropped;
+    pthread_mutex_unlock(&g_ring_mutex);
+    free(saved_data);
+    free(fill);
+    if (fail != 0) {
+        return fail;
+    }
+
+    /* E. TLS sensitive pending-buffer zeroing on copy, discard, overwrite, and direct fit. */
+    uint8_t secret[64];
+    for (size_t i = 0; i < sizeof(secret); i++) {
+        secret[i] = (uint8_t)(0xA0u + (i & 0x3fu));
+    }
+    uint8_t small_out[8];
+    uint8_t big_out[64];
+    uint64_t out_len = 0;
+
+    spaceman_mac_discard_pending();
+    if (sm_pending_return_bytes(secret, sizeof(secret), true, small_out, sizeof(small_out), &out_len)
+            != SM_ERR_BUFFER_TOO_SMALL
+        || out_len != sizeof(secret)) {
+        fail = 19;
+        goto cleanup_pending;
+    }
+    SmPendingSlot *slot = sm_pending_slot_get(false);
+    if (slot == NULL || !slot->pending || !slot->buf.sensitive
+        || slot->buf.data == NULL || slot->buf.cap < sizeof(secret)
+        || slot->buf.cap > SM_PENDING_RETAIN_CAP) {
+        fail = 20;
+        goto cleanup_pending;
+    }
+    const uint8_t *raw = slot->buf.data;
+    size_t cap = slot->buf.cap;
+
+    if (spaceman_mac_copy_pending(small_out, sizeof(small_out)) != SM_ERR_BUFFER_TOO_SMALL
+        || !slot->pending) {
+        fail = 21;
+        goto cleanup_pending;
+    }
+    memset(big_out, 0, sizeof(big_out));
+    if (spaceman_mac_copy_pending(big_out, sizeof(big_out)) != SM_OK
+        || memcmp(big_out, secret, sizeof(secret)) != 0
+        || slot->pending || slot->buf.sensitive || slot->buf.len != 0u
+        || slot->buf.data != raw || slot->buf.cap != cap
+        || !sm_test_bytes_all_zero(slot->buf.data, slot->buf.cap)) {
+        fail = 22;
+        goto cleanup_pending;
+    }
+
+    if (sm_pending_return_bytes(secret, sizeof(secret), true, NULL, 0u, &out_len)
+            != SM_ERR_BUFFER_TOO_SMALL
+        || out_len != sizeof(secret)) {
+        fail = 23;
+        goto cleanup_pending;
+    }
+    spaceman_mac_discard_pending();
+    if (slot->pending || slot->buf.sensitive || slot->buf.len != 0u
+        || slot->buf.data != raw || slot->buf.cap != cap
+        || !sm_test_bytes_all_zero(slot->buf.data, slot->buf.cap)) {
+        fail = 24;
+        goto cleanup_pending;
+    }
+
+    if (sm_pending_return_bytes(secret, sizeof(secret), true, NULL, 0u, &out_len)
+            != SM_ERR_BUFFER_TOO_SMALL) {
+        fail = 25;
+        goto cleanup_pending;
+    }
+    SmBuf *b = sm_pending_begin(false);
+    if (b != &slot->buf || slot->pending || slot->buf.sensitive || slot->buf.len != 0u
+        || slot->buf.data != raw || slot->buf.cap != cap
+        || !sm_test_bytes_all_zero(slot->buf.data, slot->buf.cap)) {
+        fail = 26;
+        goto cleanup_pending;
+    }
+
+    b = sm_pending_begin(true);
+    sm_buf_put_bytes(b, secret, sizeof(secret));
+    memset(big_out, 0, sizeof(big_out));
+    if (sm_pending_finish(b, big_out, sizeof(big_out), &out_len) != SM_OK
+        || out_len != sizeof(secret)
+        || memcmp(big_out, secret, sizeof(secret)) != 0
+        || slot->pending || slot->buf.sensitive || slot->buf.len != 0u
+        || slot->buf.data != raw || slot->buf.cap != cap
+        || !sm_test_bytes_all_zero(slot->buf.data, slot->buf.cap)) {
+        fail = 27;
+        goto cleanup_pending;
+    }
+
+cleanup_pending:
+    sm_mem_wipe(secret, sizeof(secret));
+    sm_mem_wipe(big_out, sizeof(big_out));
+    spaceman_mac_discard_pending();
+    return fail;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_runtime_log_and_bundle(void) {
+    /* 1. `sm_valid_bundle_id` valid, boundary, dot, control-char, and overlong cases. */
+    static const char *const valid_ids[] = {
+        "com.apple.Safari",
+        "a.b",
+        "A0.b-c_d.9",
+        "com.example.app/",
+    };
+    for (size_t i = 0; i < sizeof(valid_ids) / sizeof(valid_ids[0]); i++) {
+        const char *s = valid_ids[i];
+        if (!sm_valid_bundle_id((const uint8_t *)s, (uint64_t)strlen(s))) {
+            return 1;
+        }
+    }
+    if (sm_valid_bundle_id(NULL, 0u) || sm_valid_bundle_id(NULL, 3u)) {
+        return 2;
+    }
+    static const char *const invalid_ids[] = {
+        "",
+        "/",
+        "com",
+        ".com.app",
+        "com.app.",
+        "com..app",
+        "com.app./",
+        "com.app//",
+        "-com.app",
+        "_com.app",
+        "com.app ",
+        "com.app\n",
+        "com.\x01" "app",
+        "com.\x7f" "app",
+        "com.app\x80",
+        "com.app:1",
+    };
+    for (size_t i = 0; i < sizeof(invalid_ids) / sizeof(invalid_ids[0]); i++) {
+        const char *s = invalid_ids[i];
+        if (sm_valid_bundle_id((const uint8_t *)s, (uint64_t)strlen(s))) {
+            return 3;
+        }
+    }
+    const uint8_t nul_id[] = { 'a', '.', 'b', '\0', 'c' };
+    if (sm_valid_bundle_id(nul_id, sizeof(nul_id))) {
+        return 4;
+    }
+    uint8_t long_id[256];
+    long_id[0] = 'a';
+    long_id[1] = '.';
+    memset(long_id + 2, 'b', sizeof(long_id) - 2u);
+    if (!sm_valid_bundle_id(long_id, 255u) || sm_valid_bundle_id(long_id, 256u)) {
+        return 5;
+    }
+
+    /* 2. Pure pump-coalescing wait-mode selection (zero NSApplication calls). */
+    const uint32_t non_urgent = SM_STICKY_AX_DIRTY
+        | SM_STICKY_FRONTMOST_CHANGED
+        | SM_STICKY_ACTIVE_SPACE_CHANGED
+        | SM_STICKY_SPACE_GESTURE
+        | SM_STICKY_DISPLAYS_CHANGED;
+    if (sm_pump_wait_mode(true, 250u, 100u, 0u) != SM_PUMP_WAIT_IMMEDIATE
+        || sm_pump_wait_mode(false, 0u, 100u, 0u) != SM_PUMP_WAIT_IMMEDIATE
+        || sm_pump_wait_mode(false, 250u, 100u, SM_STICKY_TERMINATE) != SM_PUMP_WAIT_IMMEDIATE
+        || sm_pump_wait_mode(false, 250u, 100u, SM_STICKY_SIGNAL_QUIT) != SM_PUMP_WAIT_IMMEDIATE
+        || sm_pump_wait_mode(false, 250u, 100u, SM_STICKY_POWER_OFF) != SM_PUMP_WAIT_IMMEDIATE) {
+        return 6;
+    }
+    if (sm_pump_wait_mode(false, 25u, 0u, non_urgent) != SM_PUMP_WAIT_DIRECT
+        || sm_pump_wait_mode(false, 25u, SM_PUMP_TIMER_MIN_TOLERANCE_MS - 1u, non_urgent)
+            != SM_PUMP_WAIT_DIRECT
+        || sm_pump_wait_mode(false, 250u, SM_PUMP_TIMER_MIN_TOLERANCE_MS, non_urgent)
+            != SM_PUMP_WAIT_COALESCED
+        || sm_pump_wait_mode(false, 250u, 100u, 0u) != SM_PUMP_WAIT_COALESCED) {
+        return 7;
+    }
+
+    /* 3. Pure termination-gate state transitions (zero NSApplication/AppleEvent calls). */
+    SmTermGate gate = SM_TERM_IDLE;
+    if (!sm_term_gate_request(&gate) || gate != SM_TERM_PENDING
+        || sm_term_gate_request(&gate) || gate != SM_TERM_PENDING
+        || !sm_term_gate_cancel(&gate) || gate != SM_TERM_IDLE
+        || sm_term_gate_cancel(&gate) || gate != SM_TERM_IDLE) {
+        return 8;
+    }
+    if (!sm_term_gate_request(&gate)) {
+        return 9;
+    }
+    sm_term_gate_reply(&gate, false);
+    if (gate != SM_TERM_IDLE) {
+        return 9;
+    }
+    sm_term_gate_reply(&gate, true);
+    if (gate != SM_TERM_ALLOWED
+        || sm_term_gate_request(&gate) || gate != SM_TERM_ALLOWED
+        || sm_term_gate_cancel(&gate) || gate != SM_TERM_ALLOWED) {
+        return 10;
+    }
+    sm_term_gate_reply(&gate, false);
+    if (gate != SM_TERM_ALLOWED) {
+        return 10;
+    }
+
+    /* 4. Isolated log rotation, inode mismatch, rename failure, and 2x-limit truncation. */
+    const char *base = getenv("TMPDIR");
+    if (base == NULL || base[0] != '/') {
+        base = "/private/tmp";
+    }
+    size_t blen = strlen(base);
+    while (blen > 1u && base[blen - 1u] == '/') {
+        blen -= 1u;
+    }
+    char dir_tmpl[PATH_MAX] = { 0 };
+    if (blen >= sizeof(dir_tmpl)) {
+        return 11;
+    }
+    int dn = snprintf(dir_tmpl, sizeof(dir_tmpl), "%.*s/sm-rt-log-XXXXXX", (int)blen, base);
+    if (dn <= 0 || (size_t)dn >= sizeof(dir_tmpl) || mkdtemp(dir_tmpl) == NULL) {
+        return 11;
+    }
+    char log_path[PATH_MAX] = { 0 };
+    char prev_path[PATH_MAX] = { 0 };
+    int n1 = snprintf(NULL, 0, "%s/agent.log", dir_tmpl);
+    int n2 = snprintf(NULL, 0, "%s/agent.log.prev", dir_tmpl);
+    if (n1 > 0 && (size_t)n1 < sizeof(log_path)
+        && n2 > 0 && (size_t)n2 < sizeof(prev_path)) {
+        (void)snprintf(log_path, sizeof(log_path), "%s/agent.log", dir_tmpl);
+        (void)snprintf(prev_path, sizeof(prev_path), "%s/agent.log.prev", dir_tmpl);
+    }
+    int32_t fail = SM_OK;
+    SmLogState state = {
+        .path = log_path,
+        .fd = -1,
+        .sink_fd = -1,
+        .unchecked = 0u,
+        .limit = 64u,
+        .check_every = 16u,
+    };
+    char chunk[128];
+    memset(chunk, 'x', sizeof(chunk));
+
+    do {
+        if (log_path[0] == '\0' || prev_path[0] == '\0') {
+            fail = 12;
+            break;
+        }
+        state.fd = sm_log_open(log_path);
+        if (state.fd < 0) {
+            fail = 13;
+            break;
+        }
+        state.sink_fd = dup(state.fd);
+        if (state.sink_fd < 0) {
+            fail = 14;
+            break;
+        }
+        struct stat orig_st;
+        if (fstat(state.fd, &orig_st) != 0 || (orig_st.st_mode & 0777) != 0600) {
+            fail = 15;
+            break;
+        }
+
+        /* Below `check_every`: 70 > 64 bytes does not rotate yet. */
+        sm_log_write_all(state.sink_fd, chunk, 60u);
+        sm_log_write_state(&state, chunk, 10u);
+        struct stat prev_st;
+        if (state.unchecked != 10u || stat(prev_path, &prev_st) == 0) {
+            fail = 16;
+            break;
+        }
+
+        /* Crossing `check_every` rotates to `.prev` (mode 0600) and redirects `sink_fd`. */
+        sm_log_write_state(&state, chunk, 10u);
+        struct stat cur_st;
+        if (state.unchecked != 0u
+            || stat(prev_path, &prev_st) != 0
+            || prev_st.st_ino != orig_st.st_ino
+            || prev_st.st_size != 80
+            || (prev_st.st_mode & 0777) != 0600
+            || fstat(state.fd, &cur_st) != 0
+            || cur_st.st_ino == orig_st.st_ino
+            || cur_st.st_size != 0
+            || (cur_st.st_mode & 0777) != 0600) {
+            fail = 17;
+            break;
+        }
+        sm_log_write_state(&state, chunk, 8u);
+        if (fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 8
+            || stat(prev_path, &prev_st) != 0 || prev_st.st_size != 80) {
+            fail = 18;
+            break;
+        }
+
+        /* Different inode at `log_path`: reopens without clobbering `.prev`. */
+        sm_log_write_all(state.sink_fd, chunk, 70u);
+        if (unlink(log_path) != 0) {
+            fail = 19;
+            break;
+        }
+        int ext_fd = sm_log_open(log_path);
+        if (ext_fd < 0) {
+            fail = 19;
+            break;
+        }
+        sm_log_write_all(ext_fd, "ext", 3u);
+        struct stat ext_st;
+        bool ext_ok = (fstat(ext_fd, &ext_st) == 0);
+        (void)close(ext_fd);
+        if (!ext_ok) {
+            fail = 19;
+            break;
+        }
+        sm_log_write_state(&state, chunk, 16u);
+        if (fstat(state.fd, &cur_st) != 0
+            || cur_st.st_ino != ext_st.st_ino
+            || cur_st.st_size != 3
+            || stat(prev_path, &prev_st) != 0
+            || prev_st.st_ino != orig_st.st_ino
+            || prev_st.st_size != 80) {
+            fail = 20;
+            break;
+        }
+
+        /* Rename failure (`EISDIR` on `.prev` directory): truncates in place immediately. */
+        if (unlink(prev_path) != 0 || mkdir(prev_path, 0700) != 0) {
+            fail = 21;
+            break;
+        }
+        sm_log_write_all(state.sink_fd, chunk, 80u);
+        sm_log_write_state(&state, chunk, 16u);
+        if (fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 0) {
+            fail = 22;
+            break;
+        }
+        if (rmdir(prev_path) != 0) {
+            fail = 22;
+            break;
+        }
+
+        /* Reopen failure after move-aside (`EISDIR` on `log_path` directory): keeps file up to
+         * `2 * limit` (128), truncates once strictly past `2 * limit`. */
+        if (unlink(log_path) != 0 || mkdir(log_path, 0700) != 0) {
+            fail = 23;
+            break;
+        }
+        sm_log_write_all(state.sink_fd, chunk, 84u);
+        sm_log_write_state(&state, chunk, 16u);
+        if (fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 100) {
+            fail = 24;
+            break;
+        }
+        sm_log_write_state(&state, chunk, 28u);
+        if (fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 128) {
+            fail = 25;
+            break;
+        }
+        /* Also exercise saturating `unchecked` addition. */
+        state.unchecked = UINT64_MAX - 2u;
+        sm_log_write_state(&state, chunk, 16u);
+        if (state.unchecked != 0u || fstat(state.fd, &cur_st) != 0 || cur_st.st_size != 0) {
+            fail = 26;
+            break;
+        }
+    } while (0);
+
+    if (state.sink_fd >= 0 && state.sink_fd != state.fd) {
+        (void)close(state.sink_fd);
+    }
+    if (state.fd >= 0) {
+        (void)close(state.fd);
+    }
+    if (log_path[0] != '\0') {
+        (void)rmdir(log_path);
+        (void)unlink(log_path);
+    }
+    if (prev_path[0] != '\0') {
+        (void)rmdir(prev_path);
+        (void)unlink(prev_path);
+    }
+    (void)rmdir(dir_tmpl);
+    if (fail != 0) {
+        return fail;
+    }
+
+    /* 5. Space-gesture vs active-Space-change sticky bits and timestamps (#1097).
+     * Neither bit is in `SM_STICKY_URGENT_MASK`, so `sm_sticky_set` never calls `sm_wake_main`. */
+    const uint32_t space_mask = SM_STICKY_SPACE_GESTURE | SM_STICKY_ACTIVE_SPACE_CHANGED;
+    const uint32_t saved_space_sticky =
+        atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel) & space_mask;
+    do {
+        SmSpaceTimes before = { 0 };
+        spaceman_mac_space_times(&before);
+        spaceman_mac_note_space_gesture();
+        spaceman_mac_note_space_gesture();
+        uint32_t got =
+            atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel)
+            & space_mask;
+        SmSpaceTimes after_gesture = { 0 };
+        spaceman_mac_space_times(&after_gesture);
+        if (got != SM_STICKY_SPACE_GESTURE
+            || after_gesture.gesture_ns < before.now_ns
+            || after_gesture.changed_ns != before.changed_ns) {
+            fail = 27;
+            break;
+        }
+
+        spaceman_mac_note_space_gesture();
+        sm_note_active_space_changed();
+        got = atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel)
+            & space_mask;
+        SmSpaceTimes after_both = { 0 };
+        spaceman_mac_space_times(&after_both);
+        if (got != space_mask
+            || after_both.gesture_ns < after_gesture.now_ns
+            || after_both.changed_ns < after_gesture.now_ns) {
+            fail = 28;
+            break;
+        }
+
+        sm_note_active_space_changed();
+        spaceman_mac_note_space_gesture();
+        got = atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel)
+            & space_mask;
+        if (got != space_mask) {
+            fail = 29;
+            break;
+        }
+
+        SmSpaceTimes before_change = { 0 };
+        spaceman_mac_space_times(&before_change);
+        sm_note_active_space_changed();
+        got = atomic_fetch_and_explicit(&g_sticky_bits, ~space_mask, memory_order_acq_rel)
+            & space_mask;
+        SmSpaceTimes after_change = { 0 };
+        spaceman_mac_space_times(&after_change);
+        if (got != SM_STICKY_ACTIVE_SPACE_CHANGED
+            || after_change.changed_ns < before_change.now_ns
+            || after_change.gesture_ns != before_change.gesture_ns) {
+            fail = 30;
+            break;
+        }
+    } while (0);
+    if (saved_space_sticky != 0u) {
+        atomic_fetch_or_explicit(&g_sticky_bits, saved_space_sticky, memory_order_acq_rel);
+    }
+    return fail;
 }

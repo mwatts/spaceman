@@ -81,10 +81,6 @@ pub enum ShiftLayer {
     Shifted
 }
 
-pub fn ShiftLayer.is_shifted(layer: ShiftLayer) -> bool {
-    layer is .Shifted
-}
-
 /// One non-workspace built-in default shortcut entry.
 @derive(Eq, Show)
 pub struct Shortcuts.BuiltInAction {
@@ -182,7 +178,7 @@ pub fn OptionKey.to_str(key: OptionKey) -> str {
 
 /// Parses `[shortcuts] option_key`: `"both"`, `"left"`, or `"right"`.
 pub fn OptionKey.parse(raw: str) -> OptionKey fails { Shortcuts.Error } {
-    let normalized = std.text.lower(trimmed_unicode(raw))
+    let normalized = lowercased_unicode(trimmed_unicode(raw))
     if normalized == "both" {
         .Both
     } else if normalized == "left" {
@@ -202,7 +198,7 @@ pub fn OptionKey.parse(raw: str) -> OptionKey fails { Shortcuts.Error } {
 /// stripped by a key remapper or a synthetic event).
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum OptionSide {
-    None
+    Neither
     Left
     Right
     Both
@@ -213,7 +209,7 @@ pub enum OptionSide {
 /// untouched when `key` is `.Left` or `.Right`.
 pub fn OptionKey.matches(key: OptionKey, side: OptionSide) -> bool {
     match key {
-        .Both => !(side is .None)
+        .Both => !(side is .Neither)
         .Left => side is .Left
         .Right => side is .Right
     }
@@ -242,8 +238,6 @@ pub const Modifiers.OPTION: Modifiers = Modifiers {
     shift: false
 }
 
-pub fn Modifiers.default() -> Modifiers { Modifiers {} }
-
 impl std.Default for Modifiers {
     fn default() -> Modifiers { Modifiers {} }
 }
@@ -255,7 +249,7 @@ pub fn Modifiers.with_shift(modifiers: Modifiers) -> Modifiers {
 
 /// These modifiers, adding Shift when `layer` is `.Shifted`.
 pub fn Modifiers.with_shift_layer(modifiers: Modifiers, layer: ShiftLayer) -> Modifiers {
-    if layer.is_shifted() { modifiers.with_shift() } else { modifiers }
+    if layer is .Shifted { modifiers.with_shift() } else { modifiers }
 }
 
 /// Whether a shortcut holding these keeps working while Secure Event Input is held (a
@@ -353,7 +347,7 @@ pub fn Chord.parse(source: str) -> Chord fails { Shortcuts.Error } {
         }
         at += decoded.len
     }
-    let compact = std.text.lower(stripped)
+    let compact = lowercased_unicode(stripped)
     let split: std.text.Pair = if compact.ends_with("++") {
         let prefix: view str = compact[0..(compact.len() - 2)]
         std.text.Pair { before: prefix.to_owned(), after: "+" }
@@ -528,28 +522,29 @@ priv fn Key.parse(name: str) -> Key fails { Shortcuts.Error } {
     fail Shortcuts.Error { message: "unknown key $quoted" }
 }
 
-/// Single source of truth for non-workspace built-in default shortcuts.
+/// Single source of truth for non-workspace built-in default shortcuts, in hotkey registration
+/// priority order.
 ///
-/// Used by both `is_built_in_chord` and the Settings Shortcuts catalog so default chords never
-/// drift between the engine and the UI.
+/// Used by `HotkeyPlan`, `is_built_in_chord`, and the Settings Shortcuts catalog so default chords
+/// never drift between hotkey planning, chord matching, and the UI.
 pub const BUILT_IN_ACTION_DEFAULTS: [Shortcuts.BuiltInAction; 17] = [
-    Shortcuts.BuiltInAction { command: "back-and-forth", shift: .Base, key: .Code(0x30) },
-    Shortcuts.BuiltInAction { command: "move-workspace next", shift: .Shifted, key: .Code(0x30) },
+    Shortcuts.BuiltInAction { command: "focus left", shift: .Base, key: .Character(std.text.Char('h')) },
+    Shortcuts.BuiltInAction { command: "move-direction left", shift: .Shifted, key: .Character(std.text.Char('h')) },
+    Shortcuts.BuiltInAction { command: "focus down", shift: .Base, key: .Character(std.text.Char('j')) },
+    Shortcuts.BuiltInAction { command: "move-direction down", shift: .Shifted, key: .Character(std.text.Char('j')) },
+    Shortcuts.BuiltInAction { command: "focus up", shift: .Base, key: .Character(std.text.Char('k')) },
+    Shortcuts.BuiltInAction { command: "move-direction up", shift: .Shifted, key: .Character(std.text.Char('k')) },
+    Shortcuts.BuiltInAction { command: "focus right", shift: .Base, key: .Character(std.text.Char('l')) },
+    Shortcuts.BuiltInAction { command: "move-direction right", shift: .Shifted, key: .Character(std.text.Char('l')) },
+    Shortcuts.BuiltInAction { command: "fullscreen", shift: .Shifted, key: .Character(std.text.Char('f')) },
+    Shortcuts.BuiltInAction { command: "float", shift: .Shifted, key: .Code(0x31) },
+    Shortcuts.BuiltInAction { command: "layout", shift: .Base, key: .Character(std.text.Char('/')) },
     Shortcuts.BuiltInAction { command: "focus next", shift: .Base, key: .Character(std.text.Char('`')) },
     Shortcuts.BuiltInAction { command: "focus prev", shift: .Shifted, key: .Character(std.text.Char('`')) },
-    Shortcuts.BuiltInAction { command: "focus left", shift: .Base, key: .Character(std.text.Char('h')) },
-    Shortcuts.BuiltInAction { command: "focus down", shift: .Base, key: .Character(std.text.Char('j')) },
-    Shortcuts.BuiltInAction { command: "focus up", shift: .Base, key: .Character(std.text.Char('k')) },
-    Shortcuts.BuiltInAction { command: "focus right", shift: .Base, key: .Character(std.text.Char('l')) },
-    Shortcuts.BuiltInAction { command: "move-direction left", shift: .Shifted, key: .Character(std.text.Char('h')) },
-    Shortcuts.BuiltInAction { command: "move-direction down", shift: .Shifted, key: .Character(std.text.Char('j')) },
-    Shortcuts.BuiltInAction { command: "move-direction up", shift: .Shifted, key: .Character(std.text.Char('k')) },
-    Shortcuts.BuiltInAction { command: "move-direction right", shift: .Shifted, key: .Character(std.text.Char('l')) },
-    Shortcuts.BuiltInAction { command: "layout", shift: .Base, key: .Character(std.text.Char('/')) },
+    Shortcuts.BuiltInAction { command: "back-and-forth", shift: .Base, key: .Code(0x30) },
+    Shortcuts.BuiltInAction { command: "move-workspace next", shift: .Shifted, key: .Code(0x30) },
     Shortcuts.BuiltInAction { command: "resize shrink", shift: .Base, key: .Character(std.text.Char('-')) },
     Shortcuts.BuiltInAction { command: "resize grow", shift: .Base, key: .Character(std.text.Char('=')) },
-    Shortcuts.BuiltInAction { command: "float", shift: .Shifted, key: .Code(0x31) },
-    Shortcuts.BuiltInAction { command: "fullscreen", shift: .Shifted, key: .Character(std.text.Char('f')) },
 ]
 
 /// Returns the built-in `(ShiftLayer, Key)` default for `command`, if any.
@@ -652,15 +647,6 @@ pub fn is_built_in_chord(chord: Chord, base: Modifiers, named_workspaces: [Works
         }
     }
     false
-}
-
-/// Platform-neutral fallback for what `key` types with Shift held on the active keyboard layout.
-///
-/// Always returns `.None` in the zero-capability core; live macOS `TIS`/`UCKeyTranslate` layout
-/// lookup lives in `spaceman.macos`.
-pub fn shifted_character(key: Key) -> Option<std.text.Char> {
-    let _ = key
-    .None
 }
 
 /// What a binding does. The vocabulary is `spaceman ctl`'s.

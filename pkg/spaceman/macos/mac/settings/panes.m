@@ -151,43 +151,42 @@ static NSString *sm_active_workspaces_text(SmSettingsModel *m) {
         : [NSString stringWithFormat:@"Active on workspaces %@", joined];
 }
 
-static NSString *sm_update_channel_name(uint8_t channel) {
-    switch (channel) {
-        case SM_SETTINGS_CHANNEL_BETA:
-            return @"Beta";
-        case SM_SETTINGS_CHANNEL_STABLE:
-            return @"Stable";
-        case SM_SETTINGS_CHANNEL_DEV:
-            return @"Dev";
-        default:
-            return nil;
+typedef struct SmUpdateChannelSpec {
+    uint8_t channel;
+    NSString *__unsafe_unretained name;
+    NSString *__unsafe_unretained detail;
+    NSString *__unsafe_unretained copy;
+} SmUpdateChannelSpec;
+
+static const SmUpdateChannelSpec kSmUpdateChannels[] = {
+    { SM_SETTINGS_CHANNEL_BETA,   @"Beta",   @"Beta channel",   @"Early preview releases" },
+    { SM_SETTINGS_CHANNEL_STABLE, @"Stable", @"Stable channel", @"Tested releases" },
+    { SM_SETTINGS_CHANNEL_DEV,    @"Dev",    @"Dev channel",    @"Every change merged to dev" },
+};
+
+static const SmUpdateChannelSpec *sm_update_channel_spec(uint8_t channel) {
+    size_t n = sizeof(kSmUpdateChannels) / sizeof(kSmUpdateChannels[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (kSmUpdateChannels[i].channel == channel) {
+            return &kSmUpdateChannels[i];
+        }
     }
+    return NULL;
+}
+
+static NSString *sm_update_channel_name(uint8_t channel) {
+    const SmUpdateChannelSpec *spec = sm_update_channel_spec(channel);
+    return spec != NULL ? spec->name : nil;
 }
 
 static NSString *sm_update_channel_detail(uint8_t channel) {
-    switch (channel) {
-        case SM_SETTINGS_CHANNEL_BETA:
-            return @"Beta channel";
-        case SM_SETTINGS_CHANNEL_STABLE:
-            return @"Stable channel";
-        case SM_SETTINGS_CHANNEL_DEV:
-            return @"Dev channel";
-        default:
-            return nil;
-    }
+    const SmUpdateChannelSpec *spec = sm_update_channel_spec(channel);
+    return spec != NULL ? spec->detail : nil;
 }
 
 static NSString *sm_update_channel_copy(uint8_t channel) {
-    switch (channel) {
-        case SM_SETTINGS_CHANNEL_BETA:
-            return @"Early preview releases";
-        case SM_SETTINGS_CHANNEL_STABLE:
-            return @"Tested releases";
-        case SM_SETTINGS_CHANNEL_DEV:
-            return @"Every change merged to dev";
-        default:
-            return nil;
-    }
+    const SmUpdateChannelSpec *spec = sm_update_channel_spec(channel);
+    return spec != NULL ? spec->copy : nil;
 }
 
 static NSString *sm_update_switch_channel_label(NSString *raw, uint8_t fallback) {
@@ -245,7 +244,12 @@ static void sm_settings_build_updates_card(SmSettingsPaneView *v, SmSettingsMode
             break;
         case SM_SETTINGS_UPDATE_READY:
             title = [NSString stringWithFormat:@"Spaceman %@ is ready", m.updateVersion ?: @""];
-            detail = @"Windows are restored before it restarts";
+            if (m.updateDetail.length > 0) {
+                detail = m.updateDetail;
+                detailInk = SmSettingsInkWarning;
+            } else {
+                detail = @"Windows are restored before it restarts";
+            }
             buttonLabel = @"Install & restart";
             buttonTone = SmSettingsButtonAccent;
             buttonCmd = (uint8_t)SM_SETTINGS_CMD_INSTALL_UPDATE;
@@ -309,8 +313,7 @@ static void sm_settings_build_updates_card(SmSettingsPaneView *v, SmSettingsMode
                     SM_SETTINGS_UNUSED(pv_);
                     SM_SETTINGS_UNUSED(index_);
                     SmBuf b;
-                    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH);
-                    sm_settings_buf_put_nsstring(&b, offerSha);
+                    sm_settings_build_str(&b, (uint8_t)SM_SETTINGS_CMD_CONFIRM_UPDATE_SWITCH, offerSha);
                     (void)sm_settings_buf_send(&b);
                 });
         } else {
@@ -631,14 +634,7 @@ static BOOL sm_spacing_commit(SmSettingsPaneView *v, SmSpacingField field, int32
     SmSpacingDraft s = sm_spacing_current(v);
     sm_spacing_apply(&s, field, value);
     SmBuf b;
-    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_SPACING);
-    sm_buf_put_i32(&b, s.inner);
-    sm_buf_put_i32(&b, s.top);
-    sm_buf_put_i32(&b, s.bottom);
-    sm_buf_put_i32(&b, s.left);
-    sm_buf_put_i32(&b, s.right);
-    sm_buf_put_i32(&b, s.max_w);
-    sm_buf_put_i32(&b, s.max_h);
+    sm_settings_build_spacing(&b, s.inner, s.top, s.bottom, s.left, s.right, s.max_w, s.max_h);
     return sm_settings_buf_send(&b) ? YES : NO;
 }
 
@@ -1082,9 +1078,7 @@ static void sm_draw_workspace_badge(CGContextRef ctx, NSRect badge, NSString *la
 
 static BOOL sm_emit_workspace_monitor(uint8_t raw, NSString *selector) {
     SmBuf b;
-    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_WORKSPACE_MONITOR);
-    sm_buf_put_u8(&b, raw);
-    sm_settings_buf_put_nsstring(&b, selector);
+    sm_settings_build_u8_str(&b, (uint8_t)SM_SETTINGS_CMD_SET_WORKSPACE_MONITOR, raw, selector);
     return sm_settings_buf_send(&b) ? YES : NO;
 }
 
@@ -1817,9 +1811,7 @@ static void sm_workspace_launch_menu(SmSettingsPaneView *v, SmSettingsWorkspace 
         NSMenuItem *item = sm_settings_menu_item(sm_settings_app_name(bid), ^(SmSettingsPaneView *pv) {
             SM_SETTINGS_UNUSED(pv);
             SmBuf b;
-            sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_TOGGLE_WS_LAUNCH);
-            sm_buf_put_u8(&b, raw);
-            sm_settings_buf_put_opt_nsstring(&b, bid);
+            sm_settings_build_toggle_ws_launch(&b, raw, bid);
             (void)sm_settings_buf_send(&b);
         }, v);
         item.image = sm_settings_menu_icon(bid);
@@ -1834,9 +1826,7 @@ static void sm_workspace_launch_menu(SmSettingsPaneView *v, SmSettingsWorkspace 
         [menu addItem:sm_settings_menu_item(@"Clear all", ^(SmSettingsPaneView *pv) {
             SM_SETTINGS_UNUSED(pv);
             SmBuf b;
-            sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_TOGGLE_WS_LAUNCH);
-            sm_buf_put_u8(&b, raw);
-            sm_settings_buf_put_opt_nsstring(&b, nil);
+            sm_settings_build_toggle_ws_launch(&b, raw, nil);
             (void)sm_settings_buf_send(&b);
         }, v)];
     }
@@ -2136,7 +2126,6 @@ static void sm_settings_build_workspaces(SmSettingsPaneView *v) {
     }
 
     CGFloat hintW = sm_workspace_hint_w(m.workspaces);
-    BOOL anchoredDisplays = NO;
     if (perDisplay) {
         /* Every display runs its own 1-10: list connected displays, then launches; named workspaces stay shared. */
         NSMutableArray<SmSettingsDisplay *> *shownDisplays = [[NSMutableArray alloc] init];
@@ -2177,7 +2166,6 @@ static void sm_settings_build_workspaces(SmSettingsPaneView *v) {
             }
             sm_b_anchor(v, @"displays", NSMakeRect(v.columnX, top, v.columnW, anchorH));
             sm_b_anchor(v, @"monitors", NSMakeRect(v.columnX, top, v.columnW, anchorH));
-            anchoredDisplays = YES;
             sm_b_end_card(v);
         }
 
@@ -2205,10 +2193,6 @@ static void sm_settings_build_workspaces(SmSettingsPaneView *v) {
             }
             NSString *title = @"Named workspaces";
             CGFloat top = sm_b_begin_card(v, title);
-            if (!anchoredDisplays) {
-                sm_b_anchor(v, @"displays", NSMakeRect(v.columnX, top, v.columnW, SM_WS_ROW_H));
-                sm_b_anchor(v, @"monitors", NSMakeRect(v.columnX, top, v.columnW, SM_WS_ROW_H));
-            }
             sm_b_section_caption(v, top, title, @"Shared across displays");
             CGFloat namedPopupW = sm_workspace_popup_w(m.displays, anyOrphan ? @"Choose display" : nil);
             for (SmSettingsWorkspace *ws in named) {
@@ -2221,6 +2205,7 @@ static void sm_settings_build_workspaces(SmSettingsPaneView *v) {
 
     /* Shared 1-10 assigned across displays: one card per display (connected ones even when
      * empty, disconnected ones only while they hold workspaces). */
+    BOOL anchoredDisplays = NO;
     NSMutableArray<SmSettingsWorkspace *> *orphans = [[NSMutableArray alloc] init];
     for (SmSettingsWorkspace *ws in m.workspaces) {
         if ([m displayForSelector:ws.assignedSelector] == nil) {
@@ -2546,9 +2531,7 @@ static void sm_settings_build_labs(SmSettingsPaneView *v) {
                 SmSettingsInkSecondary, lab.enabled, ^BOOL(SmSettingsPaneView *pv, BOOL next) {
                     SM_SETTINGS_UNUSED(pv);
                     SmBuf b;
-                    sm_settings_buf_begin(&b, (uint8_t)SM_SETTINGS_CMD_SET_LAB);
-                    sm_settings_buf_put_nsstring(&b, labKey);
-                    sm_buf_put_u8(&b, next ? 1u : 0u);
+                    sm_settings_build_str_u8(&b, (uint8_t)SM_SETTINGS_CMD_SET_LAB, labKey, next ? 1u : 0u);
                     return sm_settings_buf_send(&b) ? YES : NO;
                 });
             sm_b_anchor(v, lab.slug.length > 0 ? lab.slug : labKey, row);

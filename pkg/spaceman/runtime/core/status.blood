@@ -17,7 +17,7 @@ priv fn preview_layout(
     output: spaceman.Rect,
 ) -> Vec<spaceman.Rect> {
     let layout = runtime.workspaces.engine(workspace).preview(output)
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         return std.Vec.filled(layout.len(), output)
     }
     layout
@@ -51,7 +51,23 @@ priv fn runtime_status_for_visible(
         window_overlay: .None
         drag_outline
         ghost_displays: ghost_displays(runtime, visible)
+        workspace_snapshot: .Some(runtime_workspace_change_snapshot(runtime, visible, outputs))
     }
+}
+
+/// Refreshes the focus-derived fields of an already-built `CycleStatus` (`layouts`, `menu`, and
+/// `workspace_snapshot`) together when a command updates focus after calling `runtime_status`,
+/// keeping them in sync with zero extra Accessibility IPC.
+priv fn refresh_status_focus(
+    mut status: CycleStatus,
+    runtime: WorkspaceRuntime,
+    outputs: DisplayOutputs,
+) {
+    let visible = visible_workspaces(runtime, outputs)
+    let visible_view = visible.view_of()
+    status.layouts = status_layouts(runtime, visible_view, outputs)
+    status.menu = workspace_menu(runtime, visible_view, outputs)
+    status.workspace_snapshot = .Some(runtime_workspace_change_snapshot(runtime, visible_view, outputs))
 }
 
 /// A display's managed, enabled workspaces in configured order.
@@ -130,7 +146,7 @@ priv fn workspace_preview(
     workspace: spaceman.WorkspaceId,
     preview: spaceman.Rect,
 ) -> UiHudEvent.Layout {
-    if runtime.workspaces.deck(workspace).is_monocle() {
+    if runtime.workspaces.deck(workspace) is .Monocle {
         .Fullscreen
     } else {
         .Split(preview_layout(runtime, workspace, preview))
@@ -175,7 +191,7 @@ priv fn published_status(
                 }
                 focus_cues_with(mut runtime, outputs, reported, focused, cache_view)
             } else {
-                UiFocusCues.default()
+                UiFocusCues {}
             }
             let snapshot: Option<UiSwitcherSnapshot> = if want_switcher {
                 .Some(switcher_snapshot(mut runtime, outputs, focused))
@@ -184,7 +200,7 @@ priv fn published_status(
             }
             (move snapshot, move cues)
         } else {
-            (.None, UiFocusCues.default())
+            (.None, UiFocusCues {})
         }
     let scrub_displays: Option<Vec<UiHudEvent.Display>> =
         if labs.swipe_scrub && runtime.gesture.is_none() {

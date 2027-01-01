@@ -294,7 +294,7 @@ pub fn OnboardingTour.filter_snapshot_automatic(
             return false
         }
     }
-    automatic.is_on()
+    automatic is .On
 }
 
 /// Arms the 700 ms post-grant auto-advance timer after `OnboardingFlow.Effect.AdvanceSoon`.
@@ -360,6 +360,8 @@ pub fn OnboardingTour.note_conflict_refresh(
     )
     if still_present {
         tour.recheck_conflicts_at = .Some(now)
+    } else {
+        tour.recheck_conflicts_at = .None
     }
     still_present
 }
@@ -393,6 +395,9 @@ pub fn OnboardingTour.sync_step(
         return .None
     }
     tour.synced = .Some(step)
+    if step != .Setup {
+        tour.advance_at = .None
+    }
     if step != .Arrange {
         tour.undo_notice = .None
     }
@@ -403,9 +408,7 @@ pub fn OnboardingTour.sync_step(
         .Setup | .Arrange => true
         .Welcome | .TryIt => false
     }
-    if refresh_conflicts {
-        tour.recheck_conflicts_at = .None
-    }
+    tour.recheck_conflicts_at = .None
     .Some(OnboardingTour.StepSync {
         step
         refresh_conflicts
@@ -429,7 +432,7 @@ pub fn OnboardingTour.press(
     let pressed = tour.play.press(action, now)
     let _ = tour.play.sync_chords(chords)
     let sound: OnboardingDemo.SoundCue = if !pressed.learned {
-        .None
+        .Silent
     } else if tour.play.demo.is_complete() {
         .Complete
     } else {
@@ -456,13 +459,13 @@ pub fn OnboardingTour.finish_outcome(
     if tour.flow.is_manual() {
         return .Manual
     }
-    if start_tiling.is_on() {
+    if start_tiling is .On {
         return .StartTiling
     }
     if tour.started {
         return .AlreadyStarted
     }
-    let tiling_live = tour.pending_undo_ack.is_none() && live_tiling.is_on()
+    let tiling_live = tour.pending_undo_ack.is_none() && (live_tiling is .On)
     if tour.flow.snapshot().tiling || tiling_live {
         .StartTiling
     } else {

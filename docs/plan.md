@@ -178,6 +178,53 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   via `Spacing.untile`), `Engine.accept` keeps the recalled tree if it already shows those cells
   (`layout_shows_cells`) and otherwise adopts the on-screen tree, syncing any missing,
   not-yet-retired saved slot beside it and clearing `fit`.
+- **Upstream `0cccaf58` (`#1049`, runtime/recovery/settings subset):** ports unreachable
+  parked-window exponential restore backoff (`1s..=32s` via `INACCESSIBLE_RESTORE_RETRY_MAX_SECS`,
+  resetting on Space change/gesture or paused Space/frontmost change), `GoneCheck`
+  (`Confirmed`/`Listed`/`Unreadable`, keeping Blood's `session_unavailable` guard on empty/absent
+  snapshots), repeated `restore` log and `RestoreAll` journal deduplication, and
+  `WorkerResult.Restored { failed, inaccessible }` so awake-and-unlocked `.Listed` cross-Space
+  windows stay saved in `parked-windows.json` without blocking quit, restart, termination, or
+  update (`#968`); compares `(id, frame)` pairs in `runtime_note_outputs`, compares full
+  `DisplayOutput` equality in `DisplayOutputs.selector_for`, and adds index-based
+  `DisplayOutputs.selector_at` (`#1019`); keeps raw `left_window` (including own-process Settings)
+  in `focus_workspace_entry`'s `request_focus`, preserves prior `departed` and
+  `modal_rescue_pending` when an own-process report keeps the same guarded `(window, app)`, and
+  guards `move_focused_follow`'s failed-switch focus handoff with
+  `!is_workspace_visible(runtime, target, outputs)`; surfaces `UPDATE_FAILED_PREFIX` install errors
+  on `Ready` updates in Settings (warning ink, optional `update_detail` on
+  `SM_SETTINGS_UPDATE_READY`); and adds elapsed time for still-open `secure_input_held` spans to
+  `Doctor.Summary.secure_input_held.total_ms`.
+- **Upstream `0cccaf58` (`#1049`, macOS native and modal-rescue half):** observes
+  `NSWorkspaceWillPowerOffNotification` via urgent sticky bit `SM_STICKY_POWER_OFF` (never dropped
+  on ring overflow) and drains `LoopHost.take_power_off()` in both `AppLoop.drain_fast_actions` and
+  `AppLoop.tick` to pause and restore parked windows without setting `exit_intent` or
+  `manually_paused` (so a cancelled shutdown stays alive and is not saved as a manual pause,
+  `#963`); updates `spaceman_mac_screen_locked` to consult `CGSessionCopyCurrentDictionary()`
+  (`kCGSSessionOnConsoleKey == false` or `CGSSessionScreenIsLocked`, accepting `CFBoolean` and
+  `CFNumber`) so an unlocked `Apple -> Shut Down` / restart / logout prompt with `loginwindow`
+  frontmost reports unlocked while keeping Blood's protection when the session dictionary reports
+  locked/off-console before `loginwindow` becomes frontmost, and failing closed to
+  `loginwindow_frontmost` when `CGSessionCopyCurrentDictionary()` returns `NULL` (`#963`); adds
+  `is_offscreen_modal_bounds` (requiring `>= MIN_TILE_EXTENT` on both axes, center off every
+  screen, and no `> 16 px` overlap on both axes) plus bounded (256-entry) title-free
+  `modal_rescue_log_reject` on `WorkspaceRuntime`, and relaxes `sm_is_rescuable_window_element` for
+  the app's `AXFocusedWindow` (`sm_is_rescuable_focused_offscreen_window`, layers `0 | 3 | 8`,
+  allowing missing/empty/`AXUnknown` and known `WindowSubrole`s while rejecting
+  tooltips/help tags/popovers/desktop) with bounded title-free `modal-reject` logs (`#963`); ports
+  `sm_should_skip_missing_window_id` and `sm_check_missing_window_id` (using `status=` rather than
+  `error=` to keep `agent.log` clear of recovery-gauntlet trigger words) plus `AXWindows`/`cg_layer0`
+  counts on the unmatched layer-0 diagnostic (`#998`); logs once per `(AppInstanceId, layer)`
+  (sorted, bounded by `SmObserveDiagLog`'s 256-entry cap) when a `Regular`, non-hidden, non-own,
+  non-`loginwindow` app has no on-screen layer-0 window yet owns a visible-alpha `>= 50x50` window
+  on a non-zero layer (`#897`); switches `drag_overlay.m`, `ghost_overlay.m`, `focus_overlay.m`,
+  `switcher.m`, and `window_overlay.m` from the 250 ms disconnect poll timer to event-driven
+  `sm_overlay_screen_watch_update` (`NSApplicationDidChangeScreenParametersNotification`, keeping
+  `sm_overlay_disconnect_watch_update` solely for `hud.m`, `#1007`); times `AXFrontmost` with
+  `sm_unanswered` (350 ms) in `focus.m` so `sm_focus_sequence_with` returns `SM_APP_UNANSWERED` when
+  neither `AXFrontmost` nor AppKit activation succeeds; and deduplicates identical shared ObjC
+  helpers across `wire.h`, `internal.h`, `runtime.m`, `ax.m`, and `overlay_panel.{h,m}` (keeping
+  `permission_guide.m`'s `sm_guide_is_dark` separate because it defaults to light on `nil`).
 - **Upstream `57be2d0c` (`#1057`, fixing `#1056`):** `park_table_note_escalation` moves a parked
   window's consecutive undone re-park count one past `REPARK_ATTEMPT_LIMIT` so `re-park escalation`
   is logged once per run of undone re-parks (reset when the window stays parked or displays change),
@@ -204,6 +251,25 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   closing animation that left WindowServer between the two reads is still guarded. Shared limit with
   Rust: a window ordered out while still kept alive in WindowServer looks like a window on another
   macOS desktop and is not held back.
+- **Upstream `ae4c67b0` (`#1073`, fixing `#1072`):** in `swipes.m`, `sm_swipe_collect_touches` skips
+  any `NSTouch` whose `type != NSTouchTypeIndirect` before reading `phase`, `normalizedPosition`, or
+  `identity`, and ignores gesture events containing only unsupported touches (preserving genuinely
+  empty frames) so direct touches never raise `NSInternalInconsistencyException` or look like a
+  trackpad lift. Additional Blood tightenings over `#1073`: `sm_swipe_event_touches` skips
+  `NSEventTypeDirectTouch` and catches unexpected `NSException`s from `allTouches`, and
+  `sm_swipe_read_normalized_position` catches `NSException`s from `normalizedPosition` (because
+  AppKit's getter checks an internal coordinate-space flag separately from `touch.type`, so an
+  `NSTouchTypeIndirect` touch can still throw) and skips non-finite coordinates before incrementing
+  `began` or `count`, logging once per process when an exception is caught.
+- **Upstream `8e1cf18a` (`#1100`, fixing `#1097`):** `spaceman_mac_note_space_gesture` sets its own
+  non-urgent sticky bit `SM_STICKY_SPACE_GESTURE` (`1u << 12`, keeping bit 7 reserved) instead of
+  `SM_STICKY_ACTIVE_SPACE_CHANGED`, and `LoopHost.take_space_signal() -> Option<SpaceSignal>`
+  replaces `take_active_space_changed()` with `SpaceSignal.Changed` outranking `SpaceSignal.Gesture`
+  (`SpaceSignal.merged`). Both signals still cancel interruptible worker commands, clear the drag
+  outline and ghost displays, schedule the settle recheck, and reset the paused inaccessible-restore
+  backoff; only `.Changed` calls `agent_clear_focus_cues` (Mission Control still clears cues on its
+  own path), so held three- or four-finger swipes no longer blink the focus border or inactive
+  display dimming.
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).
@@ -527,8 +593,9 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   before completing, and cleans up both `.spaceman-update-*` and legacy `.Spaceman-update-*` stale
   staging directories (failing closed on unreadable or corrupt `updates/retained-recovery`).
 - **Read-only `spaceman ctl state` and `spaceman ctl subscribe` v1 (`#621`):** adds title-free,
-  document-free JSON v1 live state snapshots (`version`, `mode`, `focused`, `displays`,
-  `workspaces` including hidden and empty enabled workspaces) as a one-shot `ctl state` command and
+  document-free JSON v1 live state snapshots (`version`, `mode`, `focused`, `focused_workspace`,
+  `displays`, `workspaces` including hidden and empty enabled workspaces) as a one-shot `ctl state`
+  command and
   a newline-delimited `ctl subscribe` stream (Blood-only, zero `config.toml` changes, zero extra
   Accessibility IPC when no subscribers are connected). `Server` promotes `subscribe` connections
   into a separate bounded pool (`MAX_SUBSCRIBERS = 16`, `SUBSCRIBER_WRITE_TIMEOUT_MS = 5_000` only
@@ -538,4 +605,57 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   When `per_display_workspaces` is enabled, `(display, id)` uniquely identifies a workspace.
   Streamed focus and layout updates run live while `mode` is `"automatic"`; while paused,
   subscribers keep the last snapshot with `mode: "paused"` (one-shot `ctl state` still reads fresh
-  focus).
+  focus). `focused` stays `null` when no window is focused; the additive `focused_workspace` field
+  (`{ "workspace", "display" }` or `null`) reports the focused visible managed workspace even when
+  empty. For a freshly reported managed window that is neither pinned nor parking-exempt, it maps
+  that window's workspace to its display's visible workspace via `visible_workspace_for_display`
+  (so paused one-shot reads match `focused.display`, and `focused.workspace` when visible, while a
+  restored hidden-workspace window reports the workspace still shown on its display); otherwise
+  (empty workspaces, pinned/parking-exempt windows, and unmanaged windows) it shares in-memory
+  `current_focused_visible_workspace` and `managed_visible_workspace_focus` with `#1076` at zero
+  extra Accessibility or WindowServer IPC, returning `null` outside `runtime.scope`. Moving focus
+  between two empty visible workspaces therefore emits a new snapshot. Window titles remain
+  excluded.
+- **Distributed workspace-change notification v1 (`#1076`):** posts
+  `anomaly.spaceman.workspace-changed` on `NSDistributedNotificationCenter` (current user login
+  session only, `deliverImmediately:YES`, `object:nil`) for the release bundle, and
+  `anomaly.spaceman.blood-dev.workspace-changed` for `SpacemanDev.app` and unbundled binaries
+  (Blood-only, zero `config.toml` or CLI changes, zero user-command execution, zero extra
+  Accessibility IPC). Fires on completed automatic cycles when the first non-empty snapshot settles
+  (`reason: "initial"`), a surviving managed display switches workspace (`"switch"`), the managed
+  display ID set changes (`"displays"`), or the focused `(display, workspace)` pair moves across
+  visible workspaces/displays (`"focus"`, sharing `current_focused_visible_workspace` with
+  `workspace_menu`). `userInfo` carries only `version` (`1`), `reason`, optional `workspace` /
+  `display` and `previous_workspace` / `previous_display` (omitted when absent, never `NSNull`), and
+  `displays` (`[{ "id", "workspace" }]`, managed displays only, unlike `ctl state` which lists every
+  display with a visible workspace), matching `ctl state` v1 IDs with zero window titles, document
+  paths, window IDs, PIDs, display names, or bundle IDs. When multiple things change in one cycle,
+  `reason` precedence is `"switch"`, then `"displays"`, then `"focus"`. Like `ctl state`'s
+  `focused_workspace` (and unlike its window-based `focused` field), `workspace` / `display` can
+  name a chosen empty workspace or the managed display under a focused pinned or unmanaged window.
+  Listeners starting after Spaceman
+  still call `spaceman ctl state` once for initial state.
+- **Behind-window focus border, instant snap, and fixed-width menu bar labels (`#1007`, `#1008`,
+  `#1004`):** `UiFocusBorder` and `SM_WIRE_FOCUS_CUES` carry the focused `window_id` (skipping
+  `0` / `kCGNullWindowID`), and `focus_overlay.m` draws the 2 pt ring strictly outside the window
+  (concentric 14 pt outer radius) on a non-floating `SmFocusBorderPanel` (unconstrained by
+  `constrainFrameRect:toScreen:`) ordered directly behind the target window via
+  `orderWindow:NSWindowBelow relativeTo:` at the target's `kCGWindowLayer` (queried via
+  `CGWindowListCreateDescriptionFromArray` without reading `kCGWindowName`, hidden if missing or
+  outside `0..<NSMainMenuWindowLevel`; inactive-display dim panels stay at `SM_LAYER_CLICK_THROUGH`).
+  The 0.14 s focus-border slide spring is removed so focus changes, moves, and resizes snap
+  immediately with zero display-link ticks while already visible, keeping only the 33 ms / 90 ms
+  reveal and leave alpha fades (snapped on Reduce Motion). `status_item.m` renders workspace labels
+  in 12 pt regular SF Mono (vertically centered in the 16 pt template image) and numbers-only mode
+  in monospaced menu-bar-sized system font so labels stay fixed-width across letters and digits.
+  No new `config.toml` keys are added.
+- **Control-socket `move-window` and `switch-target --display` (`#927`):** `spaceman ctl
+  move-window --window ID WORKSPACE [--display ID]` (options in any order) moves one managed window
+  by `window_id` without switching any display, warping the pointer, or taking keyboard focus,
+  except handing focus to a remaining visible window when parking a focused window off-screen (still
+  without moving the pointer; no `--follow` in v1; refuses unknown flags before connecting), and
+  `spaceman ctl switch-target
+  WORKSPACE --display ID` shows that display's workspace including empty ones (refusing `--display`
+  combined with `--slot` or `--window` in both `parse_command` and `WorkspaceRuntime`). Blood-only:
+  no `capabilities` field is added to `ctl status`, zero `config.toml` changes, and `root_usage` /
+  `root_help` stay unchanged (only `COMMAND_USAGE` and `ctl_help` are extended).

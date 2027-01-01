@@ -101,7 +101,7 @@ priv fn Omission.should_probe(mut omission: Omission, now: std.time.Instant) -> 
 /// AppKit keeps a group's tabs as separate windows at the group's origin, and a tab not shown
 /// since a resize can still have its old size. An older window the app keeps ordered out at that
 /// same corner also counts; it only delays that close by `OMISSION_TAB_SWITCH_SETTLE_MS`.
-priv fn Omission.has_sibling_tab_surface(
+priv fn has_sibling_tab_surface(
     runtime: WorkspaceRuntime,
     window: spaceman.PhysicalWindowId,
     server_frames: std.BTreeMap<u32, spaceman.Rect>,
@@ -110,7 +110,7 @@ priv fn Omission.has_sibling_tab_surface(
     let .Some(frame) = server_frames.get_cloned(window.window_id) else {
         return false
     }
-    let tolerance = spaceman.DEFAULT_FRAME_TOLERANCE
+    let tolerance = spaceman.FRAME_TOLERANCE
     let nearby: Vec<u32> = []
     for (id, other) in server_frames.entries_cloned() {
         if id != window.window_id && other.position_approximately_equals(frame, tolerance) {
@@ -180,7 +180,7 @@ priv fn ordered_out_tab_awaits_successor(
     }
     if expired
         || Backend.confirms_set_aside(window)
-        || !Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+        || !has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
     {
         return false
     }
@@ -200,16 +200,31 @@ priv fn ordered_out_tab_awaits_successor(
     true
 }
 
+@derive(Copy, Eq, Show)
+priv enum OmissionSiblingProbe {
+    Eligible
+    Ineligible
+}
+
+/// Target window and probe eligibility for an ordered-out omission check.
+@derive(Copy, Eq, Show)
+priv struct OrderedOutWindow {
+    priv workspace: spaceman.WorkspaceId
+    priv window: spaceman.PhysicalWindowId
+    priv sibling_probe: OmissionSiblingProbe
+    priv now: std.time.Instant
+}
+
 priv fn Omission.ordered_out_window_is_settling(
     mut runtime: WorkspaceRuntime,
-    workspace: spaceman.WorkspaceId,
-    window: spaceman.PhysicalWindowId,
-    sibling_visible_without_drag: bool,
+    target: OrderedOutWindow,
     server_frames: std.BTreeMap<u32, spaceman.Rect>,
-    now: std.time.Instant,
     mut close_recheck: Option<std.time.Instant>,
     mut window_owners: std.BTreeMap<u32, Option<spaceman.AppInstanceId>>,
 ) -> bool needs { Backend } {
+    let workspace = target.workspace
+    let window = target.window
+    let now = target.now
     // A synthesized empty app snapshot retires every slot for that app on this workspace. Limit
     // early confirmation to one bound tile, and leave native tab replacement to its settling
     // policy.
@@ -230,7 +245,7 @@ priv fn Omission.ordered_out_window_is_settling(
         .Some(bundle) => bundle != "com.mitchellh.ghostty"
         .None => false
     }
-    let probe = sibling_visible_without_drag
+    let probe = target.sibling_probe is .Eligible
         && !park_table_contains(runtime.parked, window)
         && owned_count == 1
         && first_bound == .Some(window)
@@ -261,7 +276,7 @@ priv fn Omission.ordered_out_window_is_settling(
     let awaiting_tab = probe && omission.awaits_incoming_tab(now)
     let tab_deadline = omission.next_tab_recheck(now)
     if awaiting_tab
-        && Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+        && has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
     {
         close_recheck = spaceman.instant_optional_min(close_recheck, .Some(tab_deadline))
         return true
@@ -342,7 +357,7 @@ priv fn omitted_float_awaits_incoming_tab(
         .None => false
     }
     if expired
-        || !Omission.has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
+        || !has_sibling_tab_surface(runtime, window, server_frames, mut window_owners)
     {
         return false
     }
@@ -780,13 +795,12 @@ priv fn apps_with_window_server_evidence(
             let _ = apps.insert(window.app)
             continue
         }
+        let sibling_probe: OmissionSiblingProbe =
+            if sibling_on_screen && !observation.mouse_down { .Eligible } else { .Ineligible }
         if Omission.ordered_out_window_is_settling(
             mut runtime,
-            workspace,
-            window,
-            sibling_on_screen && !observation.mouse_down,
+            OrderedOutWindow { workspace, window, sibling_probe, now },
             server,
-            now,
             mut close_recheck,
             mut window_owners,
         ) {

@@ -19,10 +19,6 @@ static const double kSmDragExitSec = 0.09;
 static const double kSmDragRevealFadeSec = SM_OVERLAY_REVEAL_FADE;
 static const double kSmDragLeaveFadeSec = 0.090;
 
-static bool sm_drag_rect_equal(SmRect a, SmRect b) {
-    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
-}
-
 static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
     CALayer *layer = [CALayer layer];
     layer.cornerRadius = kSmDragRadius;
@@ -37,12 +33,7 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
                                              blue:1.0
                                             alpha:kSmDragBorderAlpha].CGColor;
     layer.contentsScale = MAX(1.0, contentsScale);
-    layer.actions = @{
-        @"position": NSNull.null,
-        @"bounds": NSNull.null,
-        @"opacity": NSNull.null,
-        @"cornerRadius": NSNull.null,
-    };
+    layer.actions = sm_overlay_no_actions();
     return layer;
 }
 
@@ -56,7 +47,7 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
     NSPanel *_panel;
     CALayer *_outlineLayer;
     SmDisplayLinkDriver *_driver;
-    NSTimer *_disconnectTimer;
+    id _screenParamsObserver;
 
     BOOL _visible;
     BOOL _hiding;
@@ -78,13 +69,18 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
     double _panelAlphaRate; /* units per second */
 }
 
+- (void)dealloc {
+    sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
+    [_driver invalidate];
+}
+
 - (void)stopDisconnectTimer {
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, NO, nil);
+    sm_overlay_screen_watch_update(&_screenParamsObserver, NO, nil);
 }
 
 - (void)ensureDisconnectTimer {
     __weak typeof(self) weakSelf = self;
-    sm_overlay_disconnect_watch_update(&_disconnectTimer, YES, ^{
+    sm_overlay_screen_watch_update(&_screenParamsObserver, YES, ^{
         [weakSelf checkDisplayConnected];
     });
 }
@@ -155,11 +151,18 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
         _outlineLayer = sm_drag_make_outline_layer(_scale);
         [host.layer addSublayer:_outlineLayer];
         _panel.contentView = host;
-    } else if (!NSEqualRects(_panel.frame, frame)) {
-        [_panel setFrame:frame display:NO];
-        _panel.contentView.frame = NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height);
-        _panel.contentView.layer.contentsScale = _scale;
-        _outlineLayer.contentsScale = _scale;
+    } else {
+        if (!NSEqualRects(_panel.frame, frame)) {
+            [_panel setFrame:frame display:NO];
+            _panel.contentView.frame = NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height);
+        }
+        CALayer *hostLayer = _panel.contentView.layer;
+        if (hostLayer != nil && hostLayer.contentsScale != _scale) {
+            hostLayer.contentsScale = _scale;
+        }
+        if (_outlineLayer != nil && _outlineLayer.contentsScale != _scale) {
+            _outlineLayer.contentsScale = _scale;
+        }
     }
     [self ensureDriver];
     [_driver attachToScreen:screen];
@@ -283,8 +286,8 @@ static CALayer *sm_drag_make_outline_layer(CGFloat contentsScale) {
     BOOL retarget = !_hasDisplay || _displayId != targetId;
     BOOL wasVisible = _visible && !_hiding;
     if (wasVisible && !retarget
-        && sm_drag_rect_equal(_screenRect, outline->screen)
-        && sm_drag_rect_equal(_frameRect, outline->frame)
+        && sm_rect_equal(_screenRect, outline->screen)
+        && sm_rect_equal(_frameRect, outline->frame)
         && _reduceMotion == reduceMotion) {
         return;
     }

@@ -2,7 +2,10 @@
  * menu command (`pkg/spaceman/macos/mac/tabs.m`).
  *
  * Faithful port of oracle `src/macos/tabs.rs`. Reads only the last 4 top-level
- * menus in reverse order and presses at most that single menu item.
+ * menus in reverse order and presses at most that single menu item. Because
+ * AppKit's menu bar is application-scoped, both queries and `AXPress` target
+ * the application's currently active window rather than `window->window_id`;
+ * `window` is used to verify the owning process incarnation before AX IPC.
  */
 
 #include "internal.h"
@@ -30,29 +33,6 @@ typedef enum SmTabItemMatch {
     SM_TAB_MATCH_SELECTOR = 2,
 } SmTabItemMatch;
 
-static const char *sm_tabs_ax_status(AXError err, char *scratch, size_t scratch_cap) {
-    switch (err) {
-        case kAXErrorSuccess: return "Success";
-        case kAXErrorFailure: return "Failure";
-        case kAXErrorIllegalArgument: return "IllegalArgument";
-        case kAXErrorInvalidUIElement: return "InvalidUIElement";
-        case kAXErrorInvalidUIElementObserver: return "InvalidUIElementObserver";
-        case kAXErrorCannotComplete: return "CannotComplete";
-        case kAXErrorAttributeUnsupported: return "AttributeUnsupported";
-        case kAXErrorActionUnsupported: return "ActionUnsupported";
-        case kAXErrorNotificationUnsupported: return "NotificationUnsupported";
-        case kAXErrorNotImplemented: return "NotImplemented";
-        case kAXErrorNotificationAlreadyRegistered: return "NotificationAlreadyRegistered";
-        case kAXErrorNotificationNotRegistered: return "NotificationNotRegistered";
-        case kAXErrorAPIDisabled: return "APIDisabled";
-        case kAXErrorNoValue: return "NoValue";
-        case kAXErrorParameterizedAttributeUnsupported: return "ParameterizedAttributeUnsupported";
-        case kAXErrorNotEnoughPrecision: return "NotEnoughPrecision";
-        default:
-            snprintf(scratch, scratch_cap, "AXStatus(%d)", (int)err);
-            return scratch;
-    }
-}
 
 static void sm_tabs_write_message(
     const char *prefix,
@@ -70,7 +50,7 @@ static void sm_tabs_write_message(
     char code_buf[32];
     char msg[128];
     int n = snprintf(
-        msg, sizeof(msg), "%s: %s", prefix, sm_tabs_ax_status(err, code_buf, sizeof(code_buf)));
+        msg, sizeof(msg), "%s: %s", prefix, sm_ax_status_name(err, code_buf, sizeof(code_buf)));
     if (n <= 0) {
         return;
     }
@@ -290,18 +270,7 @@ static AXError sm_find_move_tab_item(AXUIElementRef application, AXUIElementRef 
                     result_err = transient;
                     goto done;
                 }
-                NSString *title = nil;
-                if (by_title == NULL) {
-                    title = sm_tabs_copy_optional_string(item, CFSTR("AXTitle"), &transient);
-                    if (transient != kAXErrorSuccess) {
-                        CFRelease(items);
-                        CFRelease(menus);
-                        result_err = transient;
-                        goto done;
-                    }
-                }
-                SmTabItemMatch match = sm_classify_menu_item(identifier, title, localized);
-                if (match == SM_TAB_MATCH_SELECTOR) {
+                if (sm_classify_menu_item(identifier, nil, localized) == SM_TAB_MATCH_SELECTOR) {
                     if (by_title != NULL) {
                         CFRelease(by_title);
                         by_title = NULL;
@@ -312,8 +281,18 @@ static AXError sm_find_move_tab_item(AXUIElementRef application, AXUIElementRef 
                     CFRelease(bar_items);
                     return kAXErrorSuccess;
                 }
-                if (match == SM_TAB_MATCH_TITLE && by_title == NULL) {
-                    by_title = (AXUIElementRef)CFRetain(item);
+                if (by_title == NULL) {
+                    NSString *title =
+                        sm_tabs_copy_optional_string(item, CFSTR("AXTitle"), &transient);
+                    if (transient != kAXErrorSuccess) {
+                        CFRelease(items);
+                        CFRelease(menus);
+                        result_err = transient;
+                        goto done;
+                    }
+                    if (sm_classify_menu_item(identifier, title, localized) == SM_TAB_MATCH_TITLE) {
+                        by_title = (AXUIElementRef)CFRetain(item);
+                    }
                 }
             }
             CFRelease(items);
@@ -333,8 +312,18 @@ done:
     return kAXErrorSuccess;
 }
 
+/* Queries the application's active window via its menu bar after verifying `window`'s
+ * process incarnation; returns 0 when the process exited or its PID was reused. */
 uint8_t spaceman_mac_window_has_multiple_tabs(const SmWindowId *window) {
     if (window == NULL || window->pid <= 0) {
+        return 0u;
+    }
+    SmAppId app = {
+        .launched_at = window->launched_at,
+        .pid = window->pid,
+        .reserved = 0,
+    };
+    if (!sm_app_incarnation_matches(app)) {
         return 0u;
     }
     @autoreleasepool {
@@ -361,6 +350,9 @@ uint8_t spaceman_mac_window_has_multiple_tabs(const SmWindowId *window) {
     }
 }
 
+/* Presses "Move Tab to New Window" on the application's active window (menu-bar scoped,
+ * not addressed to `window->window_id`). Returns `SM_ERR_GONE` if `window`'s process
+ * incarnation no longer matches. */
 int32_t spaceman_mac_detach_tab(
     const SmWindowId *window,
     uint8_t *err_out,
@@ -372,6 +364,15 @@ int32_t spaceman_mac_detach_tab(
     }
     if (window == NULL || window->pid <= 0) {
         return SM_ERR_INVALID;
+    }
+    SmAppId app = {
+        .launched_at = window->launched_at,
+        .pid = window->pid,
+        .reserved = 0,
+    };
+    if (!sm_app_incarnation_matches(app)) {
+        sm_tabs_write_message("AXApplication", kAXErrorInvalidUIElement, err_out, err_cap, err_len);
+        return SM_ERR_GONE;
     }
     @autoreleasepool {
         AXUIElementRef application = sm_ax_create_app(window->pid, SM_AX_TIMEOUT_DEFAULT_SEC);

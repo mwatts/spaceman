@@ -30,12 +30,21 @@ priv fn app_loop_select_timer_tolerance(input: TimerToleranceInput) -> std.time.
 
 priv fn agent_timer_tolerance_input(agent: AppLoop) -> TimerToleranceInput {
     let now = agent.last_tick_now
+    let paused_restore_waiting = agent.exit_intent.is_none()
+        && !worker_dispatch_is_busy(agent.worker)
+        && worker_dispatch_is_restoring(agent.worker)
+        && (app_loop_is_inaccessible_backoff(agent.inaccessible_restore_backoff)
+            || agent.restore_deferred_for_sleep)
+    let pending_control = !debug_requests_is_empty(agent.debug_requests)
+        || !debug_requests_is_empty(agent.state_stream.requests)
+        || agent.state_stream.in_flight
+        || (agent.state_stream.dirty && !agent.state_stream.awaiting_outputs)
     let restore_or_exit = worker_dispatch_is_busy(agent.worker)
-        || worker_dispatch_is_restoring_or_pending(agent.worker)
+        || (worker_dispatch_is_restoring_or_pending(agent.worker) && !paused_restore_waiting)
         || agent.exit_intent.is_some()
         || agent.pending_restart.is_some()
         || agent.pending_quit.is_some()
-        || agent.next_restore_retry.is_some()
+        || pending_control
     let automatic_interactive = if agent.automatic {
         let overlay = agent.input.overlay_hold()
         let opening_active = match agent.opening_until {
@@ -181,12 +190,16 @@ priv fn agent_tick_automatic(mut agent: AppLoop) needs { LoopHost, spaceman.Inpu
             LoopHost.set_cancelled(.On)
         }
     }
-    if LoopHost.take_active_space_changed() {
+    if LoopHost.take_space_signal() is .Some(signal) {
         let now = LoopHost.now()
         agent.last_activity = now
         agent_set_drag_outline(mut agent, .None)
         agent_clear_ghost_displays(mut agent)
-        agent_clear_focus_cues(mut agent)
+        // Held fingers signal repeatedly, often with no Space change to follow, so clearing focus
+        // cues for them makes the border and dimming blink (#1097).
+        if signal is .Changed {
+            agent_clear_focus_cues(mut agent)
+        }
         if worker_dispatch_is_interruptible_busy(agent.worker) {
             LoopHost.set_cancelled(.On)
         }
@@ -508,7 +521,7 @@ priv fn agent_dispatch_pending_input_with(
             }
             if worker_dispatch_send(mut agent.worker, move command) {
                 agent.worker_gesture_in_flight = is_gesture
-                agent.retile_in_flight = if is_retile { .Regular } else { .None }
+                agent.retile_in_flight = if is_retile { .Regular } else { .Idle }
                 if is_overlay {
                     agent.window_overlay.in_flight_generation =
                         .Some(agent.window_overlay.generation)

@@ -143,11 +143,11 @@ priv fn LayoutSuite.restart_runtime(
     move config: spaceman.config.Config,
 ) -> WorkspaceRuntime needs { Backend.TestControl } {
     let json = runtime.workspaces.state().to_json_str()
-    let restored_state = match (try spaceman.WorkspaceState.from_json_str(json)) {
+    let restored_state = match try spaceman.WorkspaceState.from_json_str(json) {
         .Ok(state) => state
         .Err(_) => {
             assert false
-            spaceman.WorkspaceState.default()
+            spaceman.WorkspaceState {}
         }
     }
     let frames = fake_inspect_state { s => s.frames.clone() }
@@ -747,11 +747,11 @@ test "layout: dwindle supports axis toggle and fullscreen layout" {
         assert test_frame_of(w1) == test_rect(0, 0, 1280, 400)
 
         let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
-        assert runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(one) is .Monocle
         assert test_frame_of(w2) == test_rect(0, 0, 1280, 800)
 
         let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, move outputs))
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert !(runtime.workspaces.deck(one) is .Monocle)
         assert test_frame_of(w1) == test_rect(0, 0, 1280, 400)
     }
 }
@@ -1119,12 +1119,12 @@ test "layout: legacy saved layout without split origin loads and keeps direction
             spaceman.config.Config.default(),
         )
         let json = runtime.workspaces.state().to_json_str()
-        assert std.text.contains(json, "\"auto_axis\":true")
+        assert json.contains("\"auto_axis\":true")
         let stripped = LayoutSuite.strip_substring(json, ",\"auto_axis\":true")
         stripped = LayoutSuite.strip_substring(stripped, ",\"auto_axis\":false")
-        assert !std.text.contains(stripped, "auto_axis")
+        assert !stripped.contains("auto_axis")
 
-        let legacy_state = match (try spaceman.WorkspaceState.from_json_str(stripped)) {
+        let legacy_state = match try spaceman.WorkspaceState.from_json_str(stripped) {
             .Ok(state) => state
             .Err(_) => {
                 assert false
@@ -1254,7 +1254,7 @@ test "layout: layout toggle exits fullscreen and applies the next split axis" {
         let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
         let _ = LayoutSuite.require_ok(try toggle_layout(mut runtime, move outputs))
 
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert !(runtime.workspaces.deck(one) is .Monocle)
         assert runtime.workspaces.engine(one).root_axis() == .Vertical
         assert test_frame_of(first).height == 400
         assert test_frame_of(second).y == 400
@@ -1341,6 +1341,47 @@ test "layout: resizing a tile previews its sibling and saves weights on release"
         assert runtime.workspaces.engine(one).layout().weight(commit_slots[0].id) == .Some(600u32)
         assert runtime.workspaces.engine(one).layout().weight(commit_slots[1].id) == .Some(400u32)
         assert Backend.TestControl.persisted_workspace_state().is_some()
+    }
+}
+
+test "layout: no-op resize commit restores siblings from a same-workspace drag preview" {
+    provide { Backend.Memory } {
+        let first = test_window(10)
+        let second = test_window(20)
+        Backend.TestControl.set_focused(.Some(first))
+        Backend.TestControl.set_frame(first, test_frame(50))
+        Backend.TestControl.set_frame(second, test_frame(500))
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        test_bind(mut runtime, one, first)
+        test_bind(mut runtime, one, second)
+
+        let _ = LayoutSuite.require_ok(try drop_window_tracked(
+            mut runtime,
+            first,
+            (750, 400),
+            .None,
+            .None,
+            .Preview,
+            test_outputs(),
+        ))
+        assert runtime.gesture.is_some()
+        assert test_frame_of(second) == test_rect(0, 0, 500, 800)
+
+        let _ = LayoutSuite.require_ok(try resize_window(
+            mut runtime,
+            first,
+            test_rect(0, 0, 500, 800),
+            .Commit,
+            test_outputs(),
+        ))
+
+        assert runtime.gesture.is_none()
+        let slots = runtime.workspaces.engine(one).slots()
+        assert runtime.workspaces.engine(one).layout().weight(slots[0].id) == .Some(1u32)
+        assert runtime.workspaces.engine(one).layout().weight(slots[1].id) == .Some(1u32)
+        assert test_frame_of(second) == test_rect(500, 0, 500, 800)
+        assert test_frame_of(first) == test_frame(50)
     }
 }
 
@@ -2009,7 +2050,7 @@ test "layout: undoing an arrangement puts every window back and forgets it" {
         assert (fake_inspect_state { s => s.frames.clone() }) != originals
 
         let result = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
-        assert result == .Some(.Restored { failed: 0 })
+        assert result == .Some(.Restored { failed: 0, inaccessible: 0 })
 
         assert (fake_inspect_state { s => s.frames.clone() }) == originals
         assert park_table_is_empty(runtime.parked)
@@ -2026,7 +2067,7 @@ test "layout: undoing an arrangement puts every window back and forgets it" {
         assert runtime.take_undo_kept() == .None
 
         let again = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
-        assert again == .Some(.Restored { failed: 0 })
+        assert again == .Some(.Restored { failed: 0, inaccessible: 0 })
         assert (fake_inspect_state { s => s.frames.clone() }) == originals
         assert runtime.take_undo_kept() == .None
     }
@@ -2042,7 +2083,7 @@ test "layout: undo arrangement reports windows that kept their tiled size" {
 
         fake_update_state { mut s => s.managed_outcome = .Some(.Constrained) }
         let result = runtime.execute(.UndoArrangement { outputs: .Some(test_outputs()) })
-        assert result == .Some(.Restored { failed: 0 })
+        assert result == .Some(.Restored { failed: 0, inaccessible: 0 })
 
         let .Some(kept) = runtime.take_undo_kept() else {
             assert false
@@ -2142,8 +2183,8 @@ test "layout: the setup inventory carries no titles and counts parked windows" {
         }
         assert secondary_len == .Some(5u64)
         let rendered = "$fresh"
-        assert !std.text.contains(rendered, LAYOUT_SUITE_SECRET_TITLE)
-        assert !std.text.contains(rendered, "title")
+        assert !rendered.contains(LAYOUT_SUITE_SECRET_TITLE)
+        assert !rendered.contains("title")
 
         let _ = LayoutSuite.require_ok(
             try arrange_windows(mut runtime, arrangement, test_outputs()),
@@ -2163,6 +2204,112 @@ test "layout: the setup inventory carries no titles and counts parked windows" {
         let unreadable = build_inventory(mut runtime, test_outputs())
         assert unreadable.apps.is_empty()
         assert unreadable.main.workspaces.len() == 5
+    }
+}
+
+test "layout: setup inventory omits ignored observed-and-parked and parked-only windows" {
+    provide { Backend.Memory } {
+        let config = test_parse_config(
+            "version = 1\n[[rules]]\nbundle_id = 'com.example.App'\ntitle = 'IgnoreMe'\naction = 'ignore'\n[[rules]]\nbundle_id = 'com.example.AllIgnored'\naction = 'ignore'\n",
+        )
+        let runtime = test_runtime_with_config(move config)
+        let app = test_app(70)
+        let ignored_app = test_app(71)
+        let frame = test_frame(100)
+        let kept_win = test_window_for(app, 701u32)
+        let obs_ignored = test_window_for(app, 702u32)
+        let parked_title_ignored = test_window_for(app, 703u32)
+        let parked_kept = test_window_for(app, 704u32)
+        let parked_bundle_ignored = test_window_for(ignored_app, 711u32)
+
+        memory_seed_app_bundle(mut runtime, app, "com.example.App")
+        memory_seed_app_bundle(mut runtime, ignored_app, "com.example.AllIgnored")
+        assert record_recovery(mut runtime, obs_ignored, frame)
+        assert record_recovery(mut runtime, parked_title_ignored, frame)
+        assert record_recovery(mut runtime, parked_kept, frame)
+        assert record_recovery(mut runtime, parked_bundle_ignored, frame)
+
+        // Leave `obs_ignored` without a rule probe so `stale_window_ignored` would return `.None`:
+        // it stays excluded only because `observed` records it before the `is_ignored()` filter.
+        fake_update_state { mut s =>
+            s.rule_probes.insert(parked_title_ignored.window_id, WindowRuleProbe {
+                bundle_id: "com.example.App"
+                title: .Some("IgnoreMe")
+                resolved: true
+            })
+            s.rule_probes.insert(parked_kept.window_id, WindowRuleProbe {
+                bundle_id: "com.example.App"
+                title: .Some("Keep")
+                resolved: true
+            })
+        }
+        let obs = spaceman.NativeObservation {
+            cycle: 1
+            mouse_down: false
+            applications: [
+                .Complete {
+                    app: spaceman.ObservedApplication {
+                        id: app
+                        bundle_id: "com.example.App"
+                    }
+                    focused: .Some(kept_win)
+                    windows: [
+                        spaceman.ObservedWindow {
+                            id: kept_win
+                            frame
+                            resizable: true
+                            title: .Some("Keep")
+                            document: .None
+                        },
+                        spaceman.ObservedWindow {
+                            id: obs_ignored
+                            frame
+                            resizable: true
+                            title: .Some("IgnoreMe")
+                            document: .None
+                        },
+                    ]
+                },
+            ]
+        }
+        Backend.TestControl.set_observation(.Some(move obs))
+
+        let inventory = build_inventory(mut runtime, test_outputs())
+        assert inventory.apps.len() == 1
+        assert inventory.apps[0].bundle_id == "com.example.App"
+        assert inventory.apps[0].windows.len() == 2
+    }
+}
+
+test "layout: arrange persists applied floats when the follow-up cycle fails" {
+    provide { Backend.Memory } {
+        let _ = LayoutSuite.seed_first_run()
+        let runtime = test_runtime()
+        let one = spaceman.WorkspaceId.one()
+        let _ = test_cycle_ok(mut runtime, test_outputs())
+        let terminal = LayoutSuite.app_window(11, 5)
+        assert runtime.workspaces.workspace_of(terminal) == .Some(one)
+        fake_update_state { mut s => s.workspace_state = .None }
+
+        let arrangement = spaceman.OnboardingPlan.Arrangement {
+            apps: [
+                spaceman.OnboardingPlan.ArrangedApp {
+                    bundle_id: LAYOUT_SUITE_TERMINAL.clone()
+                    slots: [.Float]
+                },
+            ]
+        }
+        Backend.TestControl.set_cancelled_flag(.On)
+        let outcome = try arrange_windows(mut runtime, arrangement, test_outputs())
+        Backend.TestControl.set_cancelled_flag(.Off)
+
+        assert outcome is .Err(.Cancelled)
+        assert runtime.workspaces.floating_workspace_of(terminal) == .Some(one)
+        let .Some(saved) = Backend.TestControl.persisted_workspace_state() else {
+            assert false
+            return
+        }
+        assert saved.floating.any { entry => entry.0 == terminal && entry.1 == one }
     }
 }
 
@@ -2460,8 +2607,8 @@ test "layout: focused pinned float commands act on the display showing the pin" 
         assert runtime.workspaces.engine(one).root_axis() == one_axis
 
         let _ = LayoutSuite.require_ok(try toggle_fullscreen_layout(mut runtime, outputs.clone()))
-        assert runtime.workspaces.deck(six).is_monocle()
-        assert !runtime.workspaces.deck(one).is_monocle()
+        assert runtime.workspaces.deck(six) is .Monocle
+        assert !(runtime.workspaces.deck(one) is .Monocle)
         assert runtime.workspaces.preferred_focus(six) != .Some(pin)
 
         let _ = LayoutSuite.require_ok(try cycle_focus(mut runtime, outputs.clone()))
@@ -2595,7 +2742,7 @@ test "layout: per-display gaps replace_config and role swap trigger exact spacin
         assert !runtime.exact_spacing_workspaces.contains(spaceman.WorkspaceId.one())
         assert !runtime.exact_spacing_workspaces.contains(test_ws(6))
 
-        // Changing only display_gaps by 2 pt (within DEFAULT_FRAME_TOLERANCE = 2) marks exact spacing and moves the tile.
+        // Changing only display_gaps by 2 pt (within FRAME_TOLERANCE = 2) marks exact spacing and moves the tile.
         runtime.replace_config(test_parse_config(
             "version = 1\n[settings.displays.main.gaps]\ntop = 5\n[settings.displays.secondary.gaps]\ntop = 7\n[settings.displays.replacement-id.gaps]\ntop = 7\n",
         ))

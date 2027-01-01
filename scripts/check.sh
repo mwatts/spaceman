@@ -36,13 +36,13 @@ Modes:
 EOF
         exit 0
         ;;
+    all|check|canon|lint|test|build|parity)
+        ;;
+    *)
+        echo "unknown mode: $mode (expected all|check|canon|lint|test|build|parity)" >&2
+        exit 2
+        ;;
 esac
-
-# shellcheck source=scripts/lib.sh
-. "$root/scripts/lib.sh"
-spaceman_read_toolchain_version "$root"
-spaceman_find_blood "$root" "check.sh"
-blood="$SPACEMAN_BLOOD_BIN"
 
 if [ -n "${BLOOD_CC:-}" ]; then
     case "$BLOOD_CC" in
@@ -65,10 +65,37 @@ elif [ "$(uname -s)" = "Linux" ]; then
     done
 fi
 
-export BLOOD_TOOLCHAIN=local
-cd "$root"
-"$blood" --version
-"$blood" pkg fetch
+if [ -n "${SPACEMAN_ORACLE:-}" ]; then
+    case "$SPACEMAN_ORACLE" in
+        /*) ;;
+        *)
+            oracle_dir="$(dirname -- "$SPACEMAN_ORACLE")"
+            if [ -d "$oracle_dir" ] && resolved_dir="$(CDPATH='' cd -- "$oracle_dir" 2>/dev/null && pwd)"; then
+                SPACEMAN_ORACLE="${resolved_dir%/}/$(basename -- "$SPACEMAN_ORACLE")"
+            else
+                SPACEMAN_ORACLE="${PWD%/}/$SPACEMAN_ORACLE"
+            fi
+            export SPACEMAN_ORACLE
+            ;;
+    esac
+fi
+
+# shellcheck source=scripts/lib.sh
+. "$root/scripts/lib.sh"
+spaceman_bootstrap_blood "$root" "check.sh"
+blood="$SPACEMAN_BLOOD_BIN"
+
+lint_tmp_file=""
+cleanup_check_tmp() {
+    if [ -n "$lint_tmp_file" ]; then
+        rm -f "$lint_tmp_file"
+        lint_tmp_file=""
+    fi
+}
+trap cleanup_check_tmp EXIT
+trap 'cleanup_check_tmp; exit 129' HUP
+trap 'cleanup_check_tmp; exit 130' INT
+trap 'cleanup_check_tmp; exit 143' TERM
 
 build_dev_tool() {
     mkdir -p .build
@@ -76,11 +103,11 @@ build_dev_tool() {
 }
 
 run_lint() {
-    local lint_file lint_rc=0
-    lint_file="$(mktemp)"
-    "$blood" lint --json pkg apps >"$lint_file" || lint_rc=$?
-    .build/spaceman-dev lint-filter "$lint_file" || { rm -f "$lint_file"; return 1; }
-    rm -f "$lint_file"
+    local lint_rc=0
+    lint_tmp_file="$(mktemp)"
+    "$blood" lint --json pkg apps >"$lint_tmp_file" || lint_rc=$?
+    .build/spaceman-dev lint-filter "$lint_tmp_file" || { cleanup_check_tmp; return 1; }
+    cleanup_check_tmp
     if [ "$lint_rc" -ne 0 ]; then
         return "$lint_rc"
     fi

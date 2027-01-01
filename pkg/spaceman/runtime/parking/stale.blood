@@ -169,10 +169,15 @@ priv fn UnmovableStale.center_on_any(frame: spaceman.Rect, displays: [spaceman.R
 priv fn recover_stale_parked_windows(
     mut runtime: WorkspaceRuntime,
     outputs: DisplayOutputs,
-    server_frames: std.BTreeMap<u32, spaceman.Rect>,
+    server_snapshot: Option<view std.BTreeMap<u32, spaceman.Rect>>,
     parked_before: std.BTreeSet<spaceman.PhysicalWindowId>,
     already_rescued: std.BTreeSet<u32>,
 ) needs { Backend } {
+    // An unreadable WindowServer snapshot never proves a stale window moved or closed, so leave
+    // retry-backoff and ignore caches untouched.
+    let .Some(server_frames) = server_snapshot else {
+        return
+    }
     let displays = outputs.frames()
     let screens = outputs.screens()
     let parked_ids = std.BTreeSet.new<u32>()
@@ -200,7 +205,7 @@ priv fn recover_stale_parked_windows(
             && frame.width > 1
             && frame.height > 1
             && !UnmovableStale.center_on_any(frame, displays.view_of())
-            && !frame.shows_wider_than(screens.view_of(), 2)
+            && !frame.shows_on(screens.view_of(), 2)
         {
             for display in output_displays {
                 let parked = spaceman.Rect.parked_frame_clear_of(
@@ -355,7 +360,16 @@ priv fn stale_window_ignored(
     window: spaceman.PhysicalWindowId,
     frame: spaceman.Rect,
 ) -> Option<bool> needs { Backend } {
+    if !runtime.config.has_ignore_rules() {
+        return .Some(false)
+    }
     let .Some(probe) = Backend.window_rule_probe(window) else {
+        let .Some(bundle_id) = runtime.memory.bundles.get_cloned(window.app) else {
+            return .None
+        }
+        if runtime.config.has_title_rules(bundle_id) {
+            return .None
+        }
         return .Some(match bundle_disposition(runtime, window, frame) {
             .Some(patch) => patch.is_ignored()
             .None => false

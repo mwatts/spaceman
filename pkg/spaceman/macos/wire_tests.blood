@@ -25,6 +25,7 @@ test "abi @repr(C) struct sizes and alignments match spaceman_mac.h" {
     assert std.mem.size_of<SmSwipeConfig>() == 8 && std.mem.align_of<SmSwipeConfig>() == 1
     assert std.mem.size_of<SmDragOutline>() == 40 && std.mem.align_of<SmDragOutline>() == 4
     assert std.mem.size_of<SmPollHeader>() == 16 && std.mem.align_of<SmPollHeader>() == 8
+    assert std.mem.size_of<OsVersion>() == 12 && std.mem.align_of<OsVersion>() == 4
 }
 
 test "error_kind_from_status maps every SM_ERR_* code" {
@@ -321,7 +322,7 @@ test "SMW1 keyboard layout decodes fingerprint and full tables and rejects surro
 }
 
 test "present encoders emit valid SMW1 headers and StatusItem key equivalents" {
-    let snap = StatusItem.Snapshot.default()
+    let snap = StatusItem.Snapshot {}
     snap.set_automatic(.On)
     snap.set_layouts([
         spaceman.runtime.WorkspaceLayout {
@@ -492,7 +493,7 @@ test "ghost overlay and focus cues SMW1 encoders preserve fields and enforce cap
     }
     assert (try wire_expect_end(ghost_bytes, gc)) is .Ok(())
 
-    let empty_focus = present_encode_focus_cues(spaceman.runtime.UiFocusCues.default(), .Full)
+    let empty_focus = present_encode_focus_cues(spaceman.runtime.UiFocusCues {}, .Full)
     let efc = wire_cursor_new()
     assert (try wire_read_header(empty_focus, mut efc, SM_WIRE_FOCUS_CUES)) is .Ok(())
     assert (try wire_read_u8(empty_focus, mut efc)) == .Ok(0u8)
@@ -507,6 +508,7 @@ test "ghost overlay and focus cues SMW1 encoders preserve fields and enforce cap
     let cues = spaceman.runtime.UiFocusCues {
         border: .Some(spaceman.runtime.UiFocusBorder {
             display_id: "main-uuid"
+            window_id: 42u32
             screen: spaceman.Rect { x: -1440, y: 0, width: 1440, height: 900 }
             frame: spaceman.Rect { x: -1424, y: 40, width: 700, height: 844 }
         })
@@ -518,6 +520,7 @@ test "ghost overlay and focus cues SMW1 encoders preserve fields and enforce cap
     assert (try wire_read_u8(focus_bytes, mut fc)) == .Ok(1u8)
     assert (try wire_read_u8(focus_bytes, mut fc)) == .Ok(1u8)
     assert (try wire_read_str(focus_bytes, mut fc)) == .Ok("main-uuid")
+    assert (try wire_read_u32(focus_bytes, mut fc)) == .Ok(42u32)
     assert (try wire_read_rect(focus_bytes, mut fc))
         == .Ok(spaceman.Rect { x: -1440, y: 0, width: 1440, height: 900 })
     assert (try wire_read_rect(focus_bytes, mut fc))
@@ -537,14 +540,14 @@ test "ghost overlay and focus cues SMW1 encoders preserve fields and enforce cap
     assert ghost_preview == empty_ghost
 
     let (border_id, border_preview) = present_encode_preview(.FocusBorder {
-        cues: spaceman.runtime.UiFocusCues.default()
+        cues: spaceman.runtime.UiFocusCues {}
         motion: .Full
     })
     assert border_id == SM_PREVIEW_FOCUS_BORDER
     assert border_preview == empty_focus
 
     let (dim_id, dim_preview) = present_encode_preview(.FocusDim {
-        cues: spaceman.runtime.UiFocusCues.default()
+        cues: spaceman.runtime.UiFocusCues {}
         motion: .Full
     })
     assert dim_id == SM_PREVIEW_FOCUS_DIM

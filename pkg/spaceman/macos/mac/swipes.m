@@ -16,960 +16,16 @@
  * Parity contract: `pkg/spaceman/input/suppress.blood` is the declared pure-Blood
  * reference spec, and `pkg/spaceman/macos/native_tests.blood` differentially checks
  * this live C copy against it. The C copy exists because `CGEventTap` callbacks must
- * decide synchronously on the tap thread; Blood v0.0.26 `@c_fn`/`@export` cannot hold
+ * decide synchronously on the tap thread; Blood v0.0.27 `@c_fn`/`@export` cannot hold
  * mutable Blood state without `std.Unsafe` or accept `Vec`/`str` directly (see
  * `docs/blood-gaps.md`).
  */
-#include "internal.h"
+#include "swipes/swipes_shared.h"
 #include "spaceman_mac_test.h"
-
-#include <dispatch/dispatch.h>
-#include <limits.h>
-#include <math.h>
-#include <stdatomic.h>
-#include <string.h>
-
-/* Constants matching `pkg/spaceman/input/{swipe,scrub,suppress}.blood` and `swipe_gate.blood`. */
-#define SM_SCROLL_LOCK_DISTANCE             0.01
-#define SM_SCROLL_MOMENTUM_DEADLINE_SECONDS 0.6
-#define SM_SCROLL_POST_LIFT_TAIL_SECONDS    0.05
-#define SM_SCROLL_PEEL_MAX_SECONDS          0.15
-#define SM_SWIPE_STALE_SECONDS              0.5
-#define SM_SCRUB_ENGAGE_DISTANCE            0.015
-#define SM_SCRUB_HOLD_STALE_SECONDS         4.0
-#define SM_SWIPE_PARTIAL_HOLD_SECONDS       0.15
-#define SM_SWIPE_MAX_FINGERS                4u
-#define SM_SWIPE_DOMINANCE                  2.0
-#define SM_SPACE_SLIDE_DISTANCE             0.015
-#define SM_SPACE_GESTURE_REFRESH_SECONDS    0.5
-#define SM_NATURAL_SCROLL_TTL_NS            1000000000ull
-
-/* Raw `CGScrollPhase` values matching `ScrollPhase.from_raw`. */
-#define SM_SCROLL_PHASE_NONE      0u
-#define SM_SCROLL_PHASE_BEGAN     1u
-#define SM_SCROLL_PHASE_CHANGED   2u
-#define SM_SCROLL_PHASE_ENDED     4u
-#define SM_SCROLL_PHASE_CANCELLED 8u
-#define SM_SCROLL_PHASE_MAY_BEGIN 128u
-
-/* Raw `CGMomentumScrollPhase` values matching `MomentumPhase.from_raw`. */
-#define SM_MOMENTUM_NONE     0u
-#define SM_MOMENTUM_BEGIN    1u
-#define SM_MOMENTUM_CONTINUE 2u
-#define SM_MOMENTUM_END      3u
-
-typedef struct SmTouchPt {
-    double x;
-    double y;
-} SmTouchPt;
-
-typedef struct SmScrollEvent {
-    bool is_continuous;
-    uint32_t phase;
-    uint32_t momentum;
-    double delta_x;
-    double delta_y;
-} SmScrollEvent;
-
-/* ========================================================================= */
-/* 1. Pure `ScrollSuppressor` C mirror (`pkg/spaceman/input/suppress.blood`) */
-/* ========================================================================= */
-
-typedef enum SmTouchStateKind {
-    SM_TOUCH_IDLE = 0,
-    SM_TOUCH_ACTIVE = 1,
-    SM_TOUCH_SPENT = 2,
-} SmTouchStateKind;
-
-typedef struct SmActiveTouch {
-    double start_x;
-    double start_y;
-    double last_at;
-    bool horizontal;
-    bool vertical;
-    bool fired;
-    bool has_peeling_since;
-    double peeling_since;
-    bool saw_scroll_began;
-} SmActiveTouch;
-
-typedef struct SmScrollSuppressor {
-    uint8_t fingers; /* 3 or 4 */
-    SmTouchStateKind kind;
-    SmActiveTouch active;
-    double spent_last_at;
-    bool scrub_hold;
-    bool has_momentum;
-    double momentum_lifted_at;
-    double momentum_deadline;
-    bool unclosed_scroll_began;
-    uint64_t reset_gen;
-} SmScrollSuppressor;
-
-static inline uint8_t sm_fingers_of(size_t count) {
-    if (count == 3u) {
-        return 3u;
-    }
-    if (count == 4u) {
-        return 4u;
-    }
-    return 0u;
-}
-
-static SmTouchPt sm_swipe_centroid(const SmTouchPt *touches, size_t count) {
-    double sum_x = 0.0;
-    double sum_y = 0.0;
-    for (size_t i = 0; i < count; i++) {
-        sum_x += touches[i].x;
-        sum_y += touches[i].y;
-    }
-    double denom = (double)count;
-    return (SmTouchPt){ .x = sum_x / denom, .y = sum_y / denom };
-}
-
-static void sm_suppress_init(SmScrollSuppressor *s, uint8_t fingers) {
-    memset(s, 0, sizeof(*s));
-    s->fingers = (fingers == 4u) ? 4u : 3u;
-    s->kind = SM_TOUCH_IDLE;
-}
-
-static void sm_suppress_reset(SmScrollSuppressor *s) {
-    s->kind = SM_TOUCH_IDLE;
-    memset(&s->active, 0, sizeof(s->active));
-    s->spent_last_at = 0.0;
-    s->scrub_hold = false;
-    s->has_momentum = false;
-    s->momentum_lifted_at = 0.0;
-    s->momentum_deadline = 0.0;
-    s->unclosed_scroll_began = false;
-    s->reset_gen += 1ull;
-}
-
-static void sm_suppress_set_fingers(SmScrollSuppressor *s, uint8_t fingers) {
-    uint8_t normalized = (fingers == 4u) ? 4u : 3u;
-    if (s->fingers != normalized) {
-        s->fingers = normalized;
-        sm_suppress_reset(s);
-    }
-}
-
-static void sm_suppress_set_scrub_hold(SmScrollSuppressor *s, bool enabled) {
-    s->scrub_hold = enabled;
-}
-
-static double sm_suppress_active_stale_seconds(const SmScrollSuppressor *s) {
-    return s->scrub_hold ? SM_SCRUB_HOLD_STALE_SECONDS : SM_SWIPE_STALE_SECONDS;
-}
-
-static bool sm_suppress_is_armed(const SmScrollSuppressor *s) {
-    return s->kind == SM_TOUCH_ACTIVE || s->has_momentum;
-}
-
-static void sm_suppress_pointer_pressed(SmScrollSuppressor *s) {
-    sm_suppress_reset(s);
-}
-
-static void sm_suppress_note_raw_report(
-    SmScrollSuppressor *s,
-    size_t count,
-    size_t began,
-    bool all_new
-) {
-    if (count >= 2u && (began == count || all_new) && sm_fingers_of(count) != s->fingers) {
-        sm_suppress_reset(s);
-    }
-}
-
-static void sm_suppress_hold(SmScrollSuppressor *s, double at) {
-    double active_limit = sm_suppress_active_stale_seconds(s);
-    if (s->kind == SM_TOUCH_ACTIVE) {
-        if (at + SM_SCROLL_POST_LIFT_TAIL_SECONDS >= s->active.last_at
-            && at - s->active.last_at <= active_limit) {
-            s->active.last_at = fmax(s->active.last_at, at);
-        } else {
-            sm_suppress_reset(s);
-        }
-    } else if (s->kind == SM_TOUCH_SPENT) {
-        if (at + SM_SCROLL_POST_LIFT_TAIL_SECONDS >= s->spent_last_at
-            && at - s->spent_last_at <= SM_SWIPE_STALE_SECONDS) {
-            s->spent_last_at = fmax(s->spent_last_at, at);
-        } else {
-            sm_suppress_reset(s);
-        }
-    }
-}
-
-static void sm_suppress_expire_stale(SmScrollSuppressor *s, double at) {
-    double active_limit = sm_suppress_active_stale_seconds(s);
-    if (s->kind == SM_TOUCH_ACTIVE) {
-        bool fresh = (at + SM_SCROLL_POST_LIFT_TAIL_SECONDS >= s->active.last_at)
-            && (at - s->active.last_at <= active_limit);
-        bool peel_expired = s->active.has_peeling_since
-            && (at - s->active.peeling_since > SM_SCROLL_PEEL_MAX_SECONDS);
-        if (!fresh || peel_expired) {
-            s->kind = SM_TOUCH_IDLE;
-            s->scrub_hold = false;
-            s->unclosed_scroll_began = false;
-            if (peel_expired) {
-                s->has_momentum = false;
-            }
-        }
-    } else if (s->kind == SM_TOUCH_SPENT) {
-        if (!(at + SM_SCROLL_POST_LIFT_TAIL_SECONDS >= s->spent_last_at
-              && at - s->spent_last_at <= SM_SWIPE_STALE_SECONDS)) {
-            s->kind = SM_TOUCH_IDLE;
-        }
-    }
-
-    if (s->has_momentum) {
-        if (!(at + SM_SCROLL_POST_LIFT_TAIL_SECONDS >= s->momentum_lifted_at
-              && at <= s->momentum_deadline)) {
-            s->has_momentum = false;
-            if (s->kind == SM_TOUCH_IDLE) {
-                s->unclosed_scroll_began = false;
-            }
-        }
-    }
-}
-
-static void sm_suppress_advance_peel(SmScrollSuppressor *s, double at) {
-    s->active.last_at = fmax(s->active.last_at, at);
-    double since = at;
-    if (s->active.has_peeling_since) {
-        since = s->active.peeling_since;
-    } else {
-        s->active.has_peeling_since = true;
-        s->active.peeling_since = at;
-    }
-    if (at - since > SM_SCROLL_PEEL_MAX_SECONDS) {
-        sm_suppress_reset(s);
-    }
-}
-
-static void sm_suppress_note_scrub_committed(
-    SmScrollSuppressor *s,
-    double at,
-    const SmTouchPt *touches,
-    size_t count
-) {
-    s->scrub_hold = false;
-    if (count == 0u || touches == NULL) {
-        s->kind = SM_TOUCH_IDLE;
-        s->has_momentum = true;
-        s->momentum_lifted_at = at;
-        s->momentum_deadline = at + SM_SCROLL_MOMENTUM_DEADLINE_SECONDS;
-    } else {
-        SmTouchPt c = sm_swipe_centroid(touches, count);
-        s->kind = SM_TOUCH_ACTIVE;
-        s->active = (SmActiveTouch){
-            .start_x = c.x,
-            .start_y = c.y,
-            .last_at = at,
-            .horizontal = true,
-            .vertical = false,
-            .fired = true,
-            .has_peeling_since = true,
-            .peeling_since = at,
-            .saw_scroll_began = false,
-        };
-    }
-}
-
-static void sm_suppress_on_frame(
-    SmScrollSuppressor *s,
-    double at,
-    const SmTouchPt *touches,
-    size_t count,
-    bool swipe_fired
-) {
-    sm_suppress_expire_stale(s, at);
-
-    if (count == 0u) {
-        if (s->kind == SM_TOUCH_ACTIVE && s->active.fired) {
-            s->has_momentum = true;
-            s->momentum_lifted_at = at;
-            s->momentum_deadline = at + SM_SCROLL_MOMENTUM_DEADLINE_SECONDS;
-        } else {
-            s->unclosed_scroll_began = false;
-        }
-        s->kind = SM_TOUCH_IDLE;
-        s->scrub_hold = false;
-        return;
-    }
-
-    if (count > SM_SWIPE_MAX_FINGERS) {
-        if (s->kind == SM_TOUCH_ACTIVE && s->active.fired) {
-            sm_suppress_advance_peel(s, at);
-        } else {
-            s->kind = SM_TOUCH_SPENT;
-            s->spent_last_at = at;
-            s->has_momentum = false;
-            s->unclosed_scroll_began = false;
-        }
-        return;
-    }
-
-    uint8_t fingers = sm_fingers_of(count);
-    if (fingers == 0u) {
-        if (s->kind == SM_TOUCH_ACTIVE && s->active.fired) {
-            sm_suppress_advance_peel(s, at);
-        } else {
-            s->kind = SM_TOUCH_IDLE;
-            s->unclosed_scroll_began = false;
-            if (count >= 2u) {
-                s->has_momentum = false;
-            }
-        }
-        return;
-    }
-
-    if (s->kind == SM_TOUCH_SPENT) {
-        s->spent_last_at = fmax(s->spent_last_at, at);
-        return;
-    }
-
-    if (s->kind == SM_TOUCH_ACTIVE && s->active.fired) {
-        if (fingers == s->fingers) {
-            s->active.last_at = fmax(s->active.last_at, at);
-            s->active.has_peeling_since = false;
-        } else {
-            sm_suppress_advance_peel(s, at);
-        }
-        return;
-    }
-
-    if (fingers != s->fingers) {
-        s->has_momentum = false;
-        s->unclosed_scroll_began = false;
-        if ((s->fingers == 3u && fingers == 4u)
-            || (s->fingers == 4u && fingers == 3u && s->kind == SM_TOUCH_ACTIVE)) {
-            s->kind = SM_TOUCH_SPENT;
-            s->spent_last_at = at;
-        } else {
-            s->kind = SM_TOUCH_IDLE;
-        }
-        return;
-    }
-
-    SmTouchPt c = sm_swipe_centroid(touches, count);
-    if (s->kind == SM_TOUCH_ACTIVE) {
-        s->active.last_at = fmax(s->active.last_at, at);
-        s->active.has_peeling_since = false;
-        double dx = fabs(c.x - s->active.start_x);
-        double dy = fabs(c.y - s->active.start_y);
-        s->active.fired = s->active.fired || swipe_fired;
-        s->active.horizontal = s->active.fired
-            || (dx >= SM_SCROLL_LOCK_DISTANCE && dx >= SM_SWIPE_DOMINANCE * dy);
-        s->active.vertical = !s->active.fired
-            && dy >= SM_SCROLL_LOCK_DISTANCE
-            && dy > dx;
-    } else {
-        s->unclosed_scroll_began = false;
-        s->kind = SM_TOUCH_ACTIVE;
-        s->active = (SmActiveTouch){
-            .start_x = c.x,
-            .start_y = c.y,
-            .last_at = at,
-            .horizontal = swipe_fired,
-            .vertical = false,
-            .fired = swipe_fired,
-            .has_peeling_since = false,
-            .peeling_since = 0.0,
-            .saw_scroll_began = false,
-        };
-    }
-}
-
-static bool sm_suppress_should_suppress_scroll(
-    SmScrollSuppressor *s,
-    double at,
-    SmScrollEvent ev
-) {
-    if (!sm_suppress_is_armed(s) || !ev.is_continuous) {
-        return false;
-    }
-    sm_suppress_expire_stale(s, at);
-
-    if (ev.momentum != SM_MOMENTUM_NONE) {
-        if (s->has_momentum) {
-            if (ev.momentum == SM_MOMENTUM_END) {
-                s->has_momentum = false;
-                if (s->kind == SM_TOUCH_IDLE) {
-                    s->unclosed_scroll_began = false;
-                }
-            }
-            return true;
-        }
-        if (s->kind == SM_TOUCH_ACTIVE) {
-            bool was_fired = s->active.fired;
-            s->kind = SM_TOUCH_IDLE;
-            if (was_fired) {
-                if (ev.momentum == SM_MOMENTUM_END) {
-                    s->unclosed_scroll_began = false;
-                } else {
-                    s->has_momentum = true;
-                    s->momentum_lifted_at = at;
-                    s->momentum_deadline = at + SM_SCROLL_MOMENTUM_DEADLINE_SECONDS;
-                }
-                return true;
-            }
-            s->unclosed_scroll_began = false;
-        }
-        return false;
-    }
-
-    if (s->kind == SM_TOUCH_ACTIVE) {
-        if (ev.phase != SM_SCROLL_PHASE_NONE && ev.phase != SM_SCROLL_PHASE_MAY_BEGIN) {
-            s->has_momentum = false;
-        }
-        if ((ev.phase == SM_SCROLL_PHASE_MAY_BEGIN || ev.phase == SM_SCROLL_PHASE_BEGAN)
-            && (s->active.has_peeling_since || s->active.saw_scroll_began)) {
-            sm_suppress_reset(s);
-            return false;
-        }
-        double adx = fabs(ev.delta_x);
-        double ady = fabs(ev.delta_y);
-        bool pre_lock_horizontal = !s->active.vertical
-            && adx > 0.0
-            && adx >= SM_SWIPE_DOMINANCE * ady;
-        if (ev.phase == SM_SCROLL_PHASE_BEGAN) {
-            s->active.saw_scroll_began = true;
-            if (s->active.fired && !pre_lock_horizontal) {
-                sm_suppress_reset(s);
-                return false;
-            }
-        }
-        if (!s->active.vertical && ev.phase == SM_SCROLL_PHASE_MAY_BEGIN) {
-            return true;
-        }
-        bool is_end = (ev.phase == SM_SCROLL_PHASE_ENDED || ev.phase == SM_SCROLL_PHASE_CANCELLED);
-        if (s->unclosed_scroll_began && is_end && ev.delta_x == 0.0 && ev.delta_y == 0.0) {
-            if (!s->active.has_peeling_since) {
-                s->active.has_peeling_since = true;
-                s->active.peeling_since = at;
-            }
-            s->unclosed_scroll_began = false;
-            return false;
-        }
-        if (s->active.fired || s->active.horizontal || pre_lock_horizontal) {
-            if (is_end && !s->active.has_peeling_since) {
-                s->active.has_peeling_since = true;
-                s->active.peeling_since = at;
-            }
-            return true;
-        }
-        if (ev.phase == SM_SCROLL_PHASE_BEGAN) {
-            s->unclosed_scroll_began = true;
-        } else if (is_end) {
-            s->unclosed_scroll_began = false;
-        }
-        return false;
-    }
-
-    if (s->has_momentum) {
-        if (ev.phase == SM_SCROLL_PHASE_MAY_BEGIN || ev.phase == SM_SCROLL_PHASE_BEGAN) {
-            s->has_momentum = false;
-            s->unclosed_scroll_began = false;
-            return false;
-        }
-        if (ev.phase == SM_SCROLL_PHASE_ENDED || ev.phase == SM_SCROLL_PHASE_CANCELLED) {
-            if (s->unclosed_scroll_began && ev.delta_x == 0.0 && ev.delta_y == 0.0) {
-                s->unclosed_scroll_began = false;
-                return false;
-            }
-            return true;
-        }
-        if (ev.phase == SM_SCROLL_PHASE_CHANGED
-            && at <= s->momentum_lifted_at + SM_SCROLL_POST_LIFT_TAIL_SECONDS) {
-            return true;
-        }
-        s->has_momentum = false;
-        s->unclosed_scroll_began = false;
-        return false;
-    }
-
-    return false;
-}
-
-/* Trace payload schema (little-endian, no SMW1 header):
- *   u8 initial_fingers (3 or 4), u32 op_count, then `op_count` ops:
- *     0: reset
- *     1: pointer_pressed
- *     2: set_fingers(u8 fingers)
- *     3: set_scrub_hold(u8 enabled)
- *     4: note_raw_report(u8 count, u8 began, u8 all_new)
- *     5: hold(f64 at)
- *     6: note_scrub_committed(f64 at, u8 count <= 16, { f64 x, f64 y }[count])
- *     7: on_frame(f64 at, u8 fired, u8 count <= 16, { f64 x, f64 y }[count])
- *     8: should_suppress_scroll(f64 at, u8 is_continuous, u32 phase, u32 momentum,
- *                               f64 delta_x, f64 delta_y) -> writes 0/1 to `out`
- *     9: is_armed -> writes 0/1 to `out`
- * Returns number of bytes written to `out` (>= 0), or negative `SM_ERR_*`. */
-SM_TEST_HOOK int32_t spaceman_mac_test_suppress_scroll(
-    const uint8_t *payload,
-    uint64_t payload_len,
-    uint8_t *out,
-    uint64_t out_cap
-) {
-    SmReader r;
-    sm_reader_init(&r, payload, (size_t)payload_len);
-
-    uint8_t initial_fingers = 0;
-    uint32_t op_count = 0;
-    if (!sm_read_u8(&r, &initial_fingers) || !sm_read_u32(&r, &op_count)) {
-        return SM_ERR_INVALID;
-    }
-    if (initial_fingers != 3u && initial_fingers != 4u) {
-        return SM_ERR_INVALID;
-    }
-    if (op_count > sm_reader_remaining(&r)) {
-        return SM_ERR_INVALID;
-    }
-
-    SmScrollSuppressor s;
-    sm_suppress_init(&s, initial_fingers);
-    SmTouchPt pts[SM_TOUCH_MAX_CONTACTS];
-    uint64_t written = 0;
-
-    for (uint32_t i = 0; i < op_count; i++) {
-        uint8_t tag = 0;
-        if (!sm_read_u8(&r, &tag)) {
-            return SM_ERR_INVALID;
-        }
-        switch (tag) {
-            case 0u:
-                sm_suppress_reset(&s);
-                break;
-            case 1u:
-                sm_suppress_pointer_pressed(&s);
-                break;
-            case 2u: {
-                uint8_t fingers = 0;
-                if (!sm_read_u8(&r, &fingers) || (fingers != 3u && fingers != 4u)) {
-                    return SM_ERR_INVALID;
-                }
-                sm_suppress_set_fingers(&s, fingers);
-                break;
-            }
-            case 3u: {
-                uint8_t enabled = 0;
-                if (!sm_read_u8(&r, &enabled)) {
-                    return SM_ERR_INVALID;
-                }
-                sm_suppress_set_scrub_hold(&s, enabled != 0);
-                break;
-            }
-            case 4u: {
-                uint8_t count = 0;
-                uint8_t began = 0;
-                uint8_t all_new = 0;
-                if (!sm_read_u8(&r, &count)
-                    || !sm_read_u8(&r, &began)
-                    || !sm_read_u8(&r, &all_new)) {
-                    return SM_ERR_INVALID;
-                }
-                sm_suppress_note_raw_report(&s, (size_t)count, (size_t)began, all_new != 0);
-                break;
-            }
-            case 5u: {
-                double at = 0.0;
-                if (!sm_read_f64(&r, &at)) {
-                    return SM_ERR_INVALID;
-                }
-                sm_suppress_hold(&s, at);
-                break;
-            }
-            case 6u: {
-                double at = 0.0;
-                uint8_t count = 0;
-                if (!sm_read_f64(&r, &at) || !sm_read_u8(&r, &count)
-                    || count > SM_TOUCH_MAX_CONTACTS) {
-                    return SM_ERR_INVALID;
-                }
-                for (uint8_t k = 0; k < count; k++) {
-                    if (!sm_read_f64(&r, &pts[k].x) || !sm_read_f64(&r, &pts[k].y)) {
-                        return SM_ERR_INVALID;
-                    }
-                }
-                sm_suppress_note_scrub_committed(&s, at, pts, (size_t)count);
-                break;
-            }
-            case 7u: {
-                double at = 0.0;
-                uint8_t fired = 0;
-                uint8_t count = 0;
-                if (!sm_read_f64(&r, &at)
-                    || !sm_read_u8(&r, &fired)
-                    || !sm_read_u8(&r, &count)
-                    || count > SM_TOUCH_MAX_CONTACTS) {
-                    return SM_ERR_INVALID;
-                }
-                for (uint8_t k = 0; k < count; k++) {
-                    if (!sm_read_f64(&r, &pts[k].x) || !sm_read_f64(&r, &pts[k].y)) {
-                        return SM_ERR_INVALID;
-                    }
-                }
-                sm_suppress_on_frame(&s, at, pts, (size_t)count, fired != 0);
-                break;
-            }
-            case 8u: {
-                double at = 0.0;
-                uint8_t is_cont = 0;
-                SmScrollEvent ev;
-                memset(&ev, 0, sizeof(ev));
-                if (!sm_read_f64(&r, &at)
-                    || !sm_read_u8(&r, &is_cont)
-                    || !sm_read_u32(&r, &ev.phase)
-                    || !sm_read_u32(&r, &ev.momentum)
-                    || !sm_read_f64(&r, &ev.delta_x)
-                    || !sm_read_f64(&r, &ev.delta_y)) {
-                    return SM_ERR_INVALID;
-                }
-                ev.is_continuous = (is_cont != 0);
-                if (written >= out_cap || out == NULL) {
-                    return SM_ERR_BUFFER_TOO_SMALL;
-                }
-                if (written >= (uint64_t)INT32_MAX) {
-                    return SM_ERR_INVALID;
-                }
-                out[written++] = sm_suppress_should_suppress_scroll(&s, at, ev) ? 1u : 0u;
-                break;
-            }
-            case 9u: {
-                if (written >= out_cap || out == NULL) {
-                    return SM_ERR_BUFFER_TOO_SMALL;
-                }
-                if (written >= (uint64_t)INT32_MAX) {
-                    return SM_ERR_INVALID;
-                }
-                out[written++] = sm_suppress_is_armed(&s) ? 1u : 0u;
-                break;
-            }
-            default:
-                return SM_ERR_INVALID;
-        }
-    }
-
-    if (sm_reader_remaining(&r) != 0) {
-        return SM_ERR_INVALID;
-    }
-    return (int32_t)written;
-}
-
-/* ========================================================================= */
-/* 2. Minimal live TouchFilter + fire-bit mirror (feeds C ScrollSuppressor)  */
-/* ========================================================================= */
-
-typedef struct SmTouchFilter {
-    size_t count;
-    size_t id_count;
-    uint64_t ids[SM_TOUCH_MAX_CONTACTS];
-    bool has_last_report;
-    double last_report;
-    bool has_short_since;
-    double short_since;
-} SmTouchFilter;
-
-static void sm_filter_reset(SmTouchFilter *f) {
-    memset(f, 0, sizeof(*f));
-}
-
-static bool sm_filter_are_all_new(const SmTouchFilter *f, const uint64_t *ids, size_t id_count) {
-    if (id_count == 0u || f->id_count == 0u) {
-        return false;
-    }
-    for (size_t i = 0; i < id_count; i++) {
-        for (size_t j = 0; j < f->id_count; j++) {
-            if (f->ids[j] == ids[i]) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-/* Returns true if the report is accepted; sets `*out_restart` on a fresh replacement set. */
-static bool sm_filter_accept(
-    SmTouchFilter *f,
-    double at,
-    size_t count,
-    size_t began,
-    bool lifted,
-    const uint64_t *ids,
-    size_t id_count,
-    double stale_limit,
-    bool *out_restart
-) {
-    *out_restart = false;
-    if (f->has_last_report && at - f->last_report > stale_limit) {
-        f->count = 0u;
-        f->id_count = 0u;
-        f->has_short_since = false;
-    }
-    f->has_last_report = true;
-    f->last_report = at;
-
-    size_t clamped_ids = id_count > SM_TOUCH_MAX_CONTACTS ? SM_TOUCH_MAX_CONTACTS : id_count;
-    size_t min_set = f->count < 3u ? f->count : 3u;
-    bool whole_set = (count > 0u && count >= min_set);
-    bool all_new = sm_filter_are_all_new(f, ids, clamped_ids);
-    bool restart = (f->count > 0u && whole_set && (began == count || all_new));
-    if (!(restart || lifted || count >= f->count)) {
-        if (!f->has_short_since) {
-            f->has_short_since = true;
-            f->short_since = at;
-        }
-        if (at - f->short_since < SM_SWIPE_PARTIAL_HOLD_SECONDS) {
-            return false;
-        }
-    }
-    f->count = count;
-    f->id_count = clamped_ids;
-    for (size_t i = 0; i < clamped_ids; i++) {
-        f->ids[i] = ids[i];
-    }
-    f->has_short_since = false;
-    *out_restart = restart;
-    return true;
-}
-
-typedef enum SmFireState {
-    SM_FIRE_READY = 0,
-    SM_FIRE_TRACKING = 1,
-    SM_FIRE_SPENT = 2,
-} SmFireState;
-
-typedef struct SmFireTracker {
-    SmFireState state;
-    uint8_t fingers;
-    double start_x;
-    double start_y;
-    bool has_last;
-    double last_at;
-    double threshold;
-} SmFireTracker;
-
-static void sm_fire_reset(SmFireTracker *t) {
-    t->state = SM_FIRE_READY;
-    t->fingers = 0u;
-    t->start_x = 0.0;
-    t->start_y = 0.0;
-    t->has_last = false;
-    t->last_at = 0.0;
-}
-
-/* Returns the finger count (3 or 4) that just crossed `threshold`, else 0. */
-static uint8_t sm_fire_frame(SmFireTracker *t, double at, const SmTouchPt *pts, size_t count) {
-    if (t->has_last && at - t->last_at > SM_SWIPE_STALE_SECONDS) {
-        t->state = SM_FIRE_READY;
-    }
-    t->has_last = true;
-    t->last_at = at;
-    if (count == 0u) {
-        t->state = SM_FIRE_READY;
-        return 0u;
-    }
-    if (count > SM_SWIPE_MAX_FINGERS) {
-        t->state = SM_FIRE_SPENT;
-        return 0u;
-    }
-    if (t->state == SM_FIRE_SPENT) {
-        return 0u;
-    }
-    uint8_t fingers = sm_fingers_of(count);
-    if (fingers == 0u) {
-        t->state = SM_FIRE_READY;
-        return 0u;
-    }
-    SmTouchPt c = sm_swipe_centroid(pts, count);
-    if (t->state == SM_FIRE_TRACKING && t->fingers == fingers) {
-        double dx = fabs(c.x - t->start_x);
-        double dy = fabs(c.y - t->start_y);
-        if (dx < t->threshold || dx < SM_SWIPE_DOMINANCE * dy) {
-            return 0u;
-        }
-        t->state = SM_FIRE_SPENT;
-        return fingers;
-    }
-    if (t->state == SM_FIRE_TRACKING && t->fingers == 4u) {
-        t->state = SM_FIRE_SPENT;
-        return 0u;
-    }
-    t->state = SM_FIRE_TRACKING;
-    t->fingers = fingers;
-    t->start_x = c.x;
-    t->start_y = c.y;
-    return 0u;
-}
-
-/* Synchronous `SpaceSlide` mirror (`pkg/spaceman/input/swipe.blood`) so horizontal
- * 3/4-finger macOS Space slides publish `space_gesture_at` immediately inside the
- * `kCFRunLoopCommonModes` tap callback (including while menus track). */
-typedef struct SmSpaceSlide {
-    bool has_anchor;
-    size_t count;
-    double start_x;
-    double start_y;
-} SmSpaceSlide;
-
-static void sm_space_slide_reset(SmSpaceSlide *s) {
-    s->has_anchor = false;
-    s->count = 0u;
-    s->start_x = 0.0;
-    s->start_y = 0.0;
-}
-
-static bool sm_space_slide_frame(SmSpaceSlide *s, const SmTouchPt *pts, size_t count) {
-    if (count != 3u && count != 4u) {
-        sm_space_slide_reset(s);
-        return false;
-    }
-    SmTouchPt c = sm_swipe_centroid(pts, count);
-    if (s->has_anchor && s->count == count) {
-        double dx = fabs(c.x - s->start_x);
-        double dy = fabs(c.y - s->start_y);
-        return dx >= SM_SPACE_SLIDE_DISTANCE && dx > dy;
-    }
-    s->has_anchor = true;
-    s->count = count;
-    s->start_x = c.x;
-    s->start_y = c.y;
-    return false;
-}
 
 /* ========================================================================= */
 /* 3. Live CGEventTap state (main thread only)                               */
 /* ========================================================================= */
-
-typedef enum SmScrubState {
-    SM_SCRUB_READY = 0,
-    SM_SCRUB_PENDING = 1,
-    SM_SCRUB_ACTIVE = 2,
-    SM_SCRUB_SPENT = 3,
-} SmScrubState;
-
-/* Lightweight synchronous mirror of `ScrubTracker` engagement/release/cancel state
- * (continuous progress and target offset stay in Blood's `SwipeGate`). */
-typedef struct SmScrubTracker {
-    SmScrubState state;
-    double start_x;
-    double start_y;
-    bool has_last;
-    double last_at;
-} SmScrubTracker;
-
-static void sm_scrub_reset(SmScrubTracker *t) {
-    t->state = SM_SCRUB_READY;
-    t->start_x = 0.0;
-    t->start_y = 0.0;
-    t->has_last = false;
-    t->last_at = 0.0;
-}
-
-static void sm_scrub_cancel(SmScrubTracker *t) {
-    t->state = (t->state == SM_SCRUB_ACTIVE) ? SM_SCRUB_SPENT : SM_SCRUB_READY;
-}
-
-/* Returns true if a horizontal scrub is actively engaged after this frame. */
-static bool sm_scrub_frame(
-    SmScrubTracker *t,
-    uint8_t expected_fingers,
-    double at,
-    const SmTouchPt *pts,
-    size_t count,
-    bool lifted,
-    bool *out_released,
-    bool *out_cancelled
-) {
-    *out_released = false;
-    *out_cancelled = false;
-    bool stale_short = false;
-    bool stale_scrub = false;
-    if (t->has_last) {
-        double dt = at - t->last_at;
-        stale_short = !(dt >= 0.0 && dt <= SM_SWIPE_STALE_SECONDS);
-        stale_scrub = !(dt >= 0.0 && dt <= SM_SCRUB_HOLD_STALE_SECONDS);
-    }
-    t->has_last = true;
-    t->last_at = at;
-
-    if (t->state == SM_SCRUB_ACTIVE) {
-        if (stale_scrub) {
-            t->state = SM_SCRUB_READY;
-            *out_cancelled = true;
-            return false;
-        }
-        if (count == 0u || pts == NULL) {
-            t->state = SM_SCRUB_READY;
-            *out_released = true;
-            return false;
-        }
-        size_t expected = (size_t)expected_fingers;
-        if (count < expected) {
-            t->state = SM_SCRUB_SPENT;
-            if (lifted || !stale_short) {
-                *out_released = true;
-            } else {
-                *out_cancelled = true;
-            }
-            return false;
-        }
-        if (count > expected) {
-            t->state = SM_SCRUB_SPENT;
-            *out_cancelled = true;
-            return false;
-        }
-        return true;
-    }
-
-    if (stale_short) {
-        t->state = SM_SCRUB_READY;
-    }
-    if (count == 0u || pts == NULL) {
-        t->state = SM_SCRUB_READY;
-        return false;
-    }
-    if (count > SM_SWIPE_MAX_FINGERS) {
-        t->state = SM_SCRUB_SPENT;
-        return false;
-    }
-    if (t->state == SM_SCRUB_SPENT) {
-        return false;
-    }
-    uint8_t fingers = sm_fingers_of(count);
-    if (fingers == 0u) {
-        t->state = SM_SCRUB_READY;
-        return false;
-    }
-    if (fingers != expected_fingers) {
-        if ((expected_fingers == 3u && fingers == 4u)
-            || (expected_fingers == 4u && fingers == 3u && t->state == SM_SCRUB_PENDING)) {
-            t->state = SM_SCRUB_SPENT;
-        } else {
-            t->state = SM_SCRUB_READY;
-        }
-        return false;
-    }
-
-    SmTouchPt c = sm_swipe_centroid(pts, count);
-    if (t->state != SM_SCRUB_PENDING) {
-        t->state = SM_SCRUB_PENDING;
-        t->start_x = c.x;
-        t->start_y = c.y;
-        return false;
-    }
-    double dx = fabs(c.x - t->start_x);
-    double dy = fabs(c.y - t->start_y);
-    if (dy >= SM_SCRUB_ENGAGE_DISTANCE && dy > dx) {
-        t->state = SM_SCRUB_SPENT;
-        return false;
-    }
-    if (dx < SM_SCRUB_ENGAGE_DISTANCE || dx < SM_SWIPE_DOMINANCE * dy) {
-        return false;
-    }
-    t->state = SM_SCRUB_ACTIVE;
-    return true;
-}
 
 typedef struct SmSwipeMonitor {
     bool active;
@@ -1053,28 +109,28 @@ static void sm_swipe_reset_tracking(void) {
     g_swipe.last_space_note = 0.0;
     g_swipe.space_gesture_note_due = false;
     g_swipe.last_touch_count = 0u;
-    sm_filter_reset(&g_swipe.filter);
-    sm_fire_reset(&g_swipe.fire);
-    sm_scrub_reset(&g_swipe.scrub);
-    sm_space_slide_reset(&g_swipe.space_slide);
-    sm_suppress_reset(&g_swipe.scroll);
+    sm_swp_filter_reset(&g_swipe.filter);
+    sm_swp_fire_reset(&g_swipe.fire);
+    sm_swp_scrub_reset(&g_swipe.scrub);
+    sm_swp_space_slide_reset(&g_swipe.space_slide);
+    sm_swp_suppress_reset(&g_swipe.scroll);
     g_swipe.last_seen_reset_gen = g_swipe.scroll.reset_gen;
 }
 
 static void sm_swipe_pointer_pressed(double at) {
-    sm_suppress_pointer_pressed(&g_swipe.scroll);
+    sm_swp_suppress_pointer_pressed(&g_swipe.scroll);
     sm_swipe_sync_scroll_reset(at);
     if (g_swipe.touching) {
         g_swipe.suppressed = true;
         g_swipe.sliding_spaces = false;
-        sm_space_slide_reset(&g_swipe.space_slide);
+        sm_swp_space_slide_reset(&g_swipe.space_slide);
         g_swipe.has_last_space_note = false;
         g_swipe.last_space_note = 0.0;
         g_swipe.space_gesture_note_due = false;
-        sm_fire_reset(&g_swipe.fire);
-        sm_scrub_cancel(&g_swipe.scrub);
+        sm_swp_fire_reset(&g_swipe.fire);
+        sm_swp_scrub_cancel(&g_swipe.scrub);
     } else {
-        sm_scrub_reset(&g_swipe.scrub);
+        sm_swp_scrub_reset(&g_swipe.scrub);
     }
 }
 
@@ -1091,8 +147,8 @@ static void sm_swipe_feed_frame(
         g_swipe.suppressed = false;
         g_swipe.touching = false;
         g_swipe.sliding_spaces = false;
-        sm_space_slide_reset(&g_swipe.space_slide);
-        sm_suppress_reset(&g_swipe.scroll);
+        sm_swp_space_slide_reset(&g_swipe.space_slide);
+        sm_swp_suppress_reset(&g_swipe.scroll);
         g_swipe.has_last_space_note = false;
         g_swipe.last_space_note = 0.0;
         g_swipe.space_gesture_note_due = false;
@@ -1105,7 +161,7 @@ static void sm_swipe_feed_frame(
         g_swipe.touching = false;
         g_swipe.suppressed = false;
         g_swipe.sliding_spaces = false;
-        sm_space_slide_reset(&g_swipe.space_slide);
+        sm_swp_space_slide_reset(&g_swipe.space_slide);
         g_swipe.has_last_space_note = false;
         g_swipe.last_space_note = 0.0;
         if (was_sliding) {
@@ -1115,7 +171,7 @@ static void sm_swipe_feed_frame(
         bool scrub_released = false;
         bool scrub_cancelled = false;
         if (g_swipe.scrub_mode) {
-            (void)sm_scrub_frame(
+            (void)sm_swp_scrub_frame(
                 &g_swipe.scrub,
                 g_swipe.scroll.fingers,
                 at,
@@ -1126,12 +182,12 @@ static void sm_swipe_feed_frame(
                 &scrub_cancelled
             );
         } else {
-            (void)sm_fire_frame(&g_swipe.fire, at, NULL, 0u);
+            (void)sm_swp_fire_frame(&g_swipe.fire, at, NULL, 0u);
         }
-        sm_suppress_on_frame(&g_swipe.scroll, at, NULL, 0u, false);
-        sm_suppress_set_scrub_hold(&g_swipe.scroll, false);
+        sm_swp_suppress_on_frame(&g_swipe.scroll, at, NULL, 0u, false);
+        sm_swp_suppress_set_scrub_hold(&g_swipe.scroll, false);
         if (scrub_released) {
-            sm_suppress_note_scrub_committed(&g_swipe.scroll, at, NULL, 0u);
+            sm_swp_suppress_note_scrub_committed(&g_swipe.scroll, at, NULL, 0u);
             sm_swipe_record_scrub_commit(at);
         }
         return;
@@ -1144,17 +200,17 @@ static void sm_swipe_feed_frame(
     if (pointer_down) {
         g_swipe.suppressed = true;
         g_swipe.sliding_spaces = false;
-        sm_space_slide_reset(&g_swipe.space_slide);
-        sm_suppress_pointer_pressed(&g_swipe.scroll);
+        sm_swp_space_slide_reset(&g_swipe.space_slide);
+        sm_swp_suppress_pointer_pressed(&g_swipe.scroll);
         g_swipe.has_last_space_note = false;
         g_swipe.last_space_note = 0.0;
         g_swipe.space_gesture_note_due = false;
-        sm_fire_reset(&g_swipe.fire);
-        sm_scrub_cancel(&g_swipe.scrub);
+        sm_swp_fire_reset(&g_swipe.fire);
+        sm_swp_scrub_cancel(&g_swipe.scrub);
         return;
     }
     if (g_swipe.suppressed) {
-        sm_suppress_pointer_pressed(&g_swipe.scroll);
+        sm_swp_suppress_pointer_pressed(&g_swipe.scroll);
         return;
     }
     bool recognized = false;
@@ -1162,7 +218,7 @@ static void sm_swipe_feed_frame(
     bool scrub_released = false;
     bool scrub_cancelled = false;
     if (g_swipe.scrub_mode) {
-        recognized = sm_scrub_frame(
+        recognized = sm_swp_scrub_frame(
             &g_swipe.scrub,
             g_swipe.scroll.fingers,
             at,
@@ -1174,21 +230,21 @@ static void sm_swipe_feed_frame(
         );
         emitted = recognized || scrub_released || scrub_cancelled;
     } else {
-        uint8_t fired_fingers = sm_fire_frame(&g_swipe.fire, at, pts, count);
+        uint8_t fired_fingers = sm_swp_fire_frame(&g_swipe.fire, at, pts, count);
         recognized = (fired_fingers != 0u && fired_fingers == g_swipe.scroll.fingers);
         emitted = (fired_fingers != 0u);
     }
-    sm_suppress_on_frame(&g_swipe.scroll, at, pts, count, recognized);
-    sm_suppress_set_scrub_hold(&g_swipe.scroll, recognized);
+    sm_swp_suppress_on_frame(&g_swipe.scroll, at, pts, count, recognized);
+    sm_swp_suppress_set_scrub_hold(&g_swipe.scroll, recognized);
     if (scrub_released) {
-        sm_suppress_note_scrub_committed(&g_swipe.scroll, at, pts, count);
+        sm_swp_suppress_note_scrub_committed(&g_swipe.scroll, at, pts, count);
         sm_swipe_record_scrub_commit(at);
     } else if (g_swipe.scrub_mode && scrub_cancelled) {
-        sm_suppress_reset(&g_swipe.scroll);
+        sm_swp_suppress_reset(&g_swipe.scroll);
     }
 
     /* Tracked apart from the workspace swipe so macOS desktop slides stay covered (#677). */
-    bool slid = sm_space_slide_frame(&g_swipe.space_slide, pts, count);
+    bool slid = sm_swp_space_slide_frame(&g_swipe.space_slide, pts, count);
     if (!g_swipe.sliding_spaces && (emitted || slid)) {
         g_swipe.sliding_spaces = true;
         g_swipe.has_last_space_note = true;
@@ -1276,7 +332,65 @@ static inline void sm_write_i32_le(uint8_t *dst, int32_t v) {
     sm_write_u32_le(dst, bits);
 }
 
-static bool sm_push_touch_report(
+typedef struct SmSwipeIo {
+    bool (*push_report)(void *ctx, const uint8_t *buf, uint32_t len, bool priority);
+    void (*sticky_set)(void *ctx, uint32_t bits);
+    void (*note_space_gesture)(void *ctx);
+    void (*reenable_taps)(void *ctx);
+    bool (*natural_scrolling)(void *ctx, bool sequence_start);
+    void (*pointer_location)(void *ctx, int32_t *out_x, int32_t *out_y);
+} SmSwipeIo;
+
+static bool sm_swipe_live_push_report(
+    void *ctx, const uint8_t *buf, uint32_t len, bool priority
+) {
+    (void)ctx;
+    return sm_event_push(SM_EVENT_TOUCH_REPORT, 0, buf, len, priority);
+}
+
+static void sm_swipe_live_sticky_set(void *ctx, uint32_t bits) {
+    (void)ctx;
+    sm_sticky_set(bits);
+}
+
+static void sm_swipe_live_note_space_gesture(void *ctx) {
+    (void)ctx;
+    spaceman_mac_note_space_gesture();
+}
+
+static void sm_swipe_live_reenable_taps(void *ctx) {
+    (void)ctx;
+    if (g_swipe.listen_tap != NULL) {
+        CGEventTapEnable(g_swipe.listen_tap, true);
+    }
+    if (g_swipe.scroll_tap != NULL) {
+        CGEventTapEnable(g_swipe.scroll_tap, true);
+    }
+}
+
+static bool sm_swipe_live_natural_scrolling(void *ctx, bool sequence_start) {
+    (void)ctx;
+    return sm_natural_scrolling(sequence_start);
+}
+
+static void sm_swipe_live_pointer_location(void *ctx, int32_t *out_x, int32_t *out_y) {
+    CGPoint loc = CGEventGetLocation((CGEventRef)ctx);
+    *out_x = sm_round_i32(loc.x);
+    *out_y = sm_round_i32(loc.y);
+}
+
+static const SmSwipeIo kSmSwipeLiveIo = {
+    .push_report = sm_swipe_live_push_report,
+    .sticky_set = sm_swipe_live_sticky_set,
+    .note_space_gesture = sm_swipe_live_note_space_gesture,
+    .reenable_taps = sm_swipe_live_reenable_taps,
+    .natural_scrolling = sm_swipe_live_natural_scrolling,
+    .pointer_location = sm_swipe_live_pointer_location,
+};
+
+static bool sm_push_touch_report_with(
+    const SmSwipeIo *io,
+    void *io_ctx,
     double at_sec,
     int32_t ptr_x,
     int32_t ptr_y,
@@ -1308,33 +422,230 @@ static bool sm_push_touch_report(
         sm_write_u64_le(buf + pos, ids != NULL ? ids[i] : 0ull);
         pos += 8u;
     }
-    return sm_event_push(SM_EVENT_TOUCH_REPORT, 0, buf, (uint32_t)pos, priority);
+    return io->push_report(io_ctx, buf, (uint32_t)pos, priority);
 }
 
-static SmScrollEvent sm_scroll_event_from_cg(CGEventRef event) {
-    bool is_cont = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
-    int64_t raw_phase = CGEventGetIntegerValueField(event, kCGScrollWheelEventScrollPhase);
-    int64_t raw_mom = CGEventGetIntegerValueField(event, kCGScrollWheelEventMomentumPhase);
-    uint32_t phase = (raw_phase >= 0 && raw_phase <= (int64_t)UINT32_MAX)
-        ? (uint32_t)raw_phase
-        : 0u;
-    uint32_t momentum = (raw_mom >= 0 && raw_mom <= (int64_t)UINT32_MAX)
-        ? (uint32_t)raw_mom
-        : 0u;
-    double dx = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis2);
-    double dy = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis1);
-    if (dx == 0.0 && dy == 0.0) {
-        dx = CGEventGetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis2);
-        dy = CGEventGetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis1);
+static void sm_swipe_handle_tap_disabled(const SmSwipeIo *io, void *io_ctx, double at) {
+    if (!g_swipe.active) {
+        return;
     }
-    return (SmScrollEvent){
-        .is_continuous = is_cont,
-        .phase = phase,
-        .momentum = momentum,
-        .delta_x = dx,
-        .delta_y = dy,
-    };
+    sm_swipe_reset_tracking();
+    if (at > 0.0) {
+        sm_swipe_record_scroll_reset(at);
+    }
+    io->reenable_taps(io_ctx);
+    if (!sm_push_touch_report_with(
+            io, io_ctx, at, 0, 0, SM_TOUCH_FLAG_TAP_RESET, 0u, 0u, NULL, NULL, true)) {
+        io->sticky_set(io_ctx, SM_STICKY_SWIPE_TAP_DISABLED);
+    }
 }
+
+static void sm_swipe_handle_left_down(
+    const SmSwipeIo *io, void *io_ctx, double at, bool is_down
+) {
+    if (!g_swipe.active) {
+        return;
+    }
+    bool was_left_down = g_swipe.left_button_down;
+    bool was_unsuppressed_touch = g_swipe.touching && !g_swipe.suppressed;
+    g_swipe.left_button_down = true;
+    sm_swipe_pointer_pressed(at);
+    /* Avoid waking main on every 120+ Hz drag frame once left-button-down has already
+     * been forwarded and no active forwarded touch sequence still needs suppressing. */
+    if (is_down
+        || !was_left_down
+        || !g_swipe.forwarded_left_down
+        || (g_swipe.forwarded_touch_seq && was_unsuppressed_touch)) {
+        if (sm_push_touch_report_with(
+                io, io_ctx, at, 0, 0,
+                (uint8_t)(SM_TOUCH_FLAG_POINTER_PRESSED | SM_TOUCH_FLAG_BUTTON_DOWN),
+                0u, 0u, NULL, NULL, false)) {
+            g_swipe.forwarded_left_down = true;
+        }
+    }
+}
+
+static void sm_swipe_handle_left_up(const SmSwipeIo *io, void *io_ctx, double at) {
+    if (!g_swipe.active) {
+        return;
+    }
+    g_swipe.left_button_down = false;
+    if (g_swipe.forwarded_left_down) {
+        if (sm_push_touch_report_with(
+                io, io_ctx, at, 0, 0, SM_TOUCH_FLAG_POINTER_RELEASED,
+                0u, 0u, NULL, NULL, false)) {
+            g_swipe.forwarded_left_down = false;
+        }
+    }
+}
+
+static void sm_swipe_handle_other_down(const SmSwipeIo *io, void *io_ctx, double at) {
+    if (!g_swipe.active) {
+        return;
+    }
+    sm_swipe_pointer_pressed(at);
+    /* Omit SM_TOUCH_FLAG_BUTTON_DOWN: the tap does not subscribe to RightMouseUp or
+     * OtherMouseUp, so only left-button presses may latch SwipeGate.cached_pointer_down. */
+    if (g_swipe.forwarded_touch_seq) {
+        (void)sm_push_touch_report_with(
+            io, io_ctx, at, 0, 0, SM_TOUCH_FLAG_POINTER_PRESSED, 0u, 0u, NULL, NULL, false
+        );
+    }
+}
+
+static bool sm_swipe_handle_scroll(double at, SmScrollEvent scroll) {
+    if (!g_swipe.active || !g_swipe.suppress_scroll || !sm_swp_suppress_is_armed(&g_swipe.scroll)) {
+        return false;
+    }
+    bool drop = sm_swp_suppress_should_suppress_scroll(&g_swipe.scroll, at, scroll);
+    sm_swipe_sync_scroll_reset(at);
+    return drop;
+}
+
+static void sm_swipe_handle_gesture(
+    const SmSwipeIo *io,
+    void *io_ctx,
+    double at,
+    const SmTouchPt *pts,
+    const uint64_t *ids,
+    size_t count,
+    size_t began,
+    bool lifted,
+    bool identified,
+    bool live_down
+) {
+    if (!g_swipe.active) {
+        return;
+    }
+    size_t id_count = identified ? count : 0u;
+
+    double stale_limit = sm_swipe_stale_limit();
+    bool stale = !g_swipe.has_last_frame
+        || !(at >= g_swipe.last_frame && at - g_swipe.last_frame <= stale_limit);
+    bool all_new = sm_swp_filter_are_all_new(&g_swipe.filter, ids, id_count);
+    bool boundary = (count == 0u) || !g_swipe.touching || stale || all_new;
+    if (boundary && !live_down) {
+        g_swipe.left_button_down = false;
+    }
+    bool button_down = g_swipe.left_button_down || live_down;
+
+    /* Advance synchronous ScrollSuppressor and SpaceSlide mirrors before emitting to Blood. */
+    sm_swp_suppress_note_raw_report(&g_swipe.scroll, count, began, all_new);
+    if (g_swipe.scrub_mode
+        && g_swipe.scrub.state == SM_SCRUB_ACTIVE
+        && count >= 2u
+        && (began == count || all_new)
+        && sm_swp_fingers_of(count) != g_swipe.scroll.fingers) {
+        bool ignored_restart = false;
+        sm_swp_scrub_reset(&g_swipe.scrub);
+        sm_swp_filter_reset(&g_swipe.filter);
+        sm_swp_fire_reset(&g_swipe.fire);
+        sm_swp_suppress_reset(&g_swipe.scroll);
+        g_swipe.suppressed = false;
+        g_swipe.sliding_spaces = false;
+        sm_swp_space_slide_reset(&g_swipe.space_slide);
+        g_swipe.has_last_space_note = false;
+        g_swipe.last_space_note = 0.0;
+        g_swipe.space_gesture_note_due = false;
+        (void)sm_swp_filter_accept(
+            &g_swipe.filter,
+            at,
+            count,
+            began,
+            lifted,
+            ids,
+            id_count,
+            SM_SWIPE_STALE_SECONDS,
+            &ignored_restart
+        );
+        sm_swipe_feed_frame(at, pts, count, button_down, lifted);
+    } else {
+        bool restart = false;
+        if (!sm_swp_filter_accept(
+                &g_swipe.filter,
+                at,
+                count,
+                began,
+                lifted,
+                ids,
+                id_count,
+                stale_limit,
+                &restart)) {
+            g_swipe.has_last_frame = true;
+            g_swipe.last_frame = at;
+            g_swipe.fire.has_last = true;
+            g_swipe.fire.last_at = at;
+            g_swipe.scrub.has_last = true;
+            g_swipe.scrub.last_at = at;
+            sm_swp_suppress_hold(&g_swipe.scroll, at);
+            if (g_swipe.sliding_spaces) {
+                g_swipe.space_gesture_note_due = true;
+            }
+        } else {
+            if (restart) {
+                if (g_swipe.scrub_mode) {
+                    sm_swp_scrub_reset(&g_swipe.scrub);
+                }
+                sm_swipe_feed_frame(at, NULL, 0u, button_down, false);
+            }
+            sm_swipe_feed_frame(at, pts, count, button_down, lifted);
+        }
+    }
+    sm_swipe_sync_scroll_reset(at);
+
+    if (g_swipe.space_gesture_note_due) {
+        g_swipe.space_gesture_note_due = false;
+        io->note_space_gesture(io_ctx);
+    }
+
+    /* Skip waking Blood for 0/1/2-finger frames (and sequences already suppressed by a
+     * pointer press before reaching 3 fingers) when no >=3-finger sequence is open in
+     * Blood's SwipeGate. Once opened (including 5+ fingers that spend Swipe.Tracker),
+     * forward every frame until an accepted lift clears `g_swipe.touching`. */
+    bool starting_forward = !g_swipe.forwarded_touch_seq;
+    bool should_forward = g_swipe.forwarded_touch_seq
+        || (count >= 3u && !g_swipe.suppressed);
+    if (!should_forward) {
+        if (g_swipe.forwarded_left_down && !g_swipe.left_button_down && !live_down) {
+            if (sm_push_touch_report_with(
+                    io, io_ctx, at, 0, 0, SM_TOUCH_FLAG_POINTER_RELEASED,
+                    0u, 0u, NULL, NULL, false)) {
+                g_swipe.forwarded_left_down = false;
+            }
+        }
+        return;
+    }
+
+    bool natural = io->natural_scrolling(io_ctx, starting_forward || (boundary && count > 0u));
+    int32_t ptr_x = 0;
+    int32_t ptr_y = 0;
+    io->pointer_location(io_ctx, &ptr_x, &ptr_y);
+    uint8_t flags = 0u;
+    if (lifted) {
+        flags |= SM_TOUCH_FLAG_LIFTED;
+    }
+    if (live_down) {
+        flags |= SM_TOUCH_FLAG_BUTTON_DOWN;
+    }
+    if (natural) {
+        flags |= SM_TOUCH_FLAG_NATURAL_SCROLL;
+    }
+    if (identified && count > 0u) {
+        flags |= SM_TOUCH_FLAG_HAS_IDS;
+    }
+    if (sm_push_touch_report_with(
+            io, io_ctx, at, ptr_x, ptr_y, flags, (uint8_t)began, (uint8_t)count, pts,
+            identified ? ids : NULL, false)) {
+        g_swipe.forwarded_touch_seq = g_swipe.touching;
+        if ((starting_forward || boundary) && !live_down) {
+            g_swipe.forwarded_left_down = false;
+        }
+    }
+}
+
+/* Main-run-loop-only latches so an unexpected AppKit touch exception logs at most once per run. */
+static bool g_swipe_logged_all_touches_throw = false;
+static bool g_swipe_logged_position_throw = false;
 
 static CGEventRef sm_swipe_tap_callback(
     CGEventTapProxy proxy,
@@ -1350,19 +661,7 @@ static CGEventRef sm_swipe_tap_callback(
             return event;
         }
         double at = event != NULL ? (double)CGEventGetTimestamp(event) * 1e-9 : 0.0;
-        sm_swipe_reset_tracking();
-        if (at > 0.0) {
-            sm_swipe_record_scroll_reset(at);
-        }
-        if (g_swipe.listen_tap != NULL) {
-            CGEventTapEnable(g_swipe.listen_tap, true);
-        }
-        if (g_swipe.scroll_tap != NULL) {
-            CGEventTapEnable(g_swipe.scroll_tap, true);
-        }
-        if (!sm_push_touch_report(at, 0, 0, SM_TOUCH_FLAG_TAP_RESET, 0u, 0u, NULL, NULL, true)) {
-            sm_sticky_set(SM_STICKY_SWIPE_TAP_DISABLED);
-        }
+        sm_swipe_handle_tap_disabled(&kSmSwipeLiveIo, NULL, at);
         return event;
     }
 
@@ -1371,51 +670,22 @@ static CGEventRef sm_swipe_tap_callback(
     }
 
     if (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseDragged) {
-        bool was_left_down = g_swipe.left_button_down;
-        bool was_unsuppressed_touch = g_swipe.touching && !g_swipe.suppressed;
         double at = (double)CGEventGetTimestamp(event) * 1e-9;
-        g_swipe.left_button_down = true;
-        sm_swipe_pointer_pressed(at);
-        /* Avoid waking main on every 120+ Hz drag frame once left-button-down has already
-         * been forwarded and no active forwarded touch sequence still needs suppressing. */
-        if (type == kCGEventLeftMouseDown
-            || !was_left_down
-            || !g_swipe.forwarded_left_down
-            || (g_swipe.forwarded_touch_seq && was_unsuppressed_touch)) {
-            if (sm_push_touch_report(
-                    at, 0, 0,
-                    (uint8_t)(SM_TOUCH_FLAG_POINTER_PRESSED | SM_TOUCH_FLAG_BUTTON_DOWN),
-                    0u, 0u, NULL, NULL, false)) {
-                g_swipe.forwarded_left_down = true;
-            }
-        }
+        sm_swipe_handle_left_down(&kSmSwipeLiveIo, NULL, at, type == kCGEventLeftMouseDown);
         return event;
     }
     if (type == kCGEventLeftMouseUp) {
-        g_swipe.left_button_down = false;
-        if (g_swipe.forwarded_left_down) {
-            double at = (double)CGEventGetTimestamp(event) * 1e-9;
-            if (sm_push_touch_report(
-                    at, 0, 0, SM_TOUCH_FLAG_POINTER_RELEASED, 0u, 0u, NULL, NULL, false)) {
-                g_swipe.forwarded_left_down = false;
-            }
-        }
+        double at = g_swipe.forwarded_left_down ? (double)CGEventGetTimestamp(event) * 1e-9 : 0.0;
+        sm_swipe_handle_left_up(&kSmSwipeLiveIo, NULL, at);
         return event;
     }
     if (type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown) {
         double at = (double)CGEventGetTimestamp(event) * 1e-9;
-        sm_swipe_pointer_pressed(at);
-        /* Omit SM_TOUCH_FLAG_BUTTON_DOWN: the tap does not subscribe to RightMouseUp or
-         * OtherMouseUp, so only left-button presses may latch SwipeGate.cached_pointer_down. */
-        if (g_swipe.forwarded_touch_seq) {
-            (void)sm_push_touch_report(
-                at, 0, 0, SM_TOUCH_FLAG_POINTER_PRESSED, 0u, 0u, NULL, NULL, false
-            );
-        }
+        sm_swipe_handle_other_down(&kSmSwipeLiveIo, NULL, at);
         return event;
     }
     if (type == kCGEventScrollWheel) {
-        if (!g_swipe.suppress_scroll || !sm_suppress_is_armed(&g_swipe.scroll)) {
+        if (!g_swipe.suppress_scroll || !sm_swp_suppress_is_armed(&g_swipe.scroll)) {
             return event;
         }
         uint64_t raw_ts = CGEventGetTimestamp(event);
@@ -1423,10 +693,8 @@ static CGEventRef sm_swipe_tap_callback(
             return event;
         }
         double at = (double)raw_ts * 1e-9;
-        SmScrollEvent scroll = sm_scroll_event_from_cg(event);
-        bool drop = sm_suppress_should_suppress_scroll(&g_swipe.scroll, at, scroll);
-        sm_swipe_sync_scroll_reset(at);
-        return drop ? NULL : event;
+        SmScrollEvent scroll = sm_swp_scroll_event_from_cg(event);
+        return sm_swipe_handle_scroll(at, scroll) ? NULL : event;
     }
     if (type != (CGEventType)NSEventTypeGesture) {
         return event;
@@ -1437,163 +705,48 @@ static CGEventRef sm_swipe_tap_callback(
         if (ns_event == nil) {
             return event;
         }
-        double at = ns_event.timestamp;
-        SmTouchPt pts[SM_TOUCH_MAX_CONTACTS];
-        uint64_t ids[SM_TOUCH_MAX_CONTACTS];
-        size_t count = 0u;
-        size_t began = 0u;
-        bool lifted = false;
-        bool identified = true;
-
-        NSSet<NSTouch *> *touches = ns_event.allTouches;
-        for (NSTouch *touch in touches) {
-            NSTouchPhase phase = touch.phase;
-            if ((phase & (NSTouchPhaseEnded | NSTouchPhaseCancelled)) != 0) {
-                lifted = true;
-            } else if ((phase & NSTouchPhaseTouching) != 0) {
-                if (count >= SM_TOUCH_MAX_CONTACTS) {
-                    continue;
-                }
-                if ((phase & NSTouchPhaseBegan) != 0) {
-                    began += 1u;
-                }
-                NSPoint pos = touch.normalizedPosition;
-                pts[count] = (SmTouchPt){ .x = (double)pos.x, .y = (double)pos.y };
-                id<NSObject, NSCopying> identity = touch.identity;
-                if (identity != nil && [(id)identity isKindOfClass:[NSObject class]]) {
-                    ids[count] = (uint64_t)[identity hash];
-                } else {
-                    ids[count] = 0ull;
-                    identified = false;
-                }
-                count += 1u;
-            }
-        }
-
-        size_t id_count = identified ? count : 0u;
-        bool live_down = sm_pointer_button_down();
-
-        double stale_limit = sm_swipe_stale_limit();
-        bool stale = !g_swipe.has_last_frame
-            || !(at >= g_swipe.last_frame && at - g_swipe.last_frame <= stale_limit);
-        bool all_new = sm_filter_are_all_new(&g_swipe.filter, ids, id_count);
-        bool boundary = (count == 0u) || !g_swipe.touching || stale || all_new;
-        if (boundary && !live_down) {
-            g_swipe.left_button_down = false;
-        }
-        bool button_down = g_swipe.left_button_down || live_down;
-
-        /* Advance synchronous ScrollSuppressor and SpaceSlide mirrors before emitting to Blood. */
-        sm_suppress_note_raw_report(&g_swipe.scroll, count, began, all_new);
-        if (g_swipe.scrub_mode
-            && g_swipe.scrub.state == SM_SCRUB_ACTIVE
-            && count >= 2u
-            && (began == count || all_new)
-            && sm_fingers_of(count) != g_swipe.scroll.fingers) {
-            bool ignored_restart = false;
-            sm_scrub_reset(&g_swipe.scrub);
-            sm_filter_reset(&g_swipe.filter);
-            sm_fire_reset(&g_swipe.fire);
-            sm_suppress_reset(&g_swipe.scroll);
-            g_swipe.suppressed = false;
-            g_swipe.sliding_spaces = false;
-            sm_space_slide_reset(&g_swipe.space_slide);
-            g_swipe.has_last_space_note = false;
-            g_swipe.last_space_note = 0.0;
-            g_swipe.space_gesture_note_due = false;
-            (void)sm_filter_accept(
-                &g_swipe.filter,
-                at,
-                count,
-                began,
-                lifted,
-                ids,
-                id_count,
-                SM_SWIPE_STALE_SECONDS,
-                &ignored_restart
-            );
-            sm_swipe_feed_frame(at, pts, count, button_down, lifted);
-        } else {
-            bool restart = false;
-            if (!sm_filter_accept(
-                    &g_swipe.filter,
-                    at,
-                    count,
-                    began,
-                    lifted,
-                    ids,
-                    id_count,
-                    stale_limit,
-                    &restart)) {
-                g_swipe.has_last_frame = true;
-                g_swipe.last_frame = at;
-                g_swipe.fire.has_last = true;
-                g_swipe.fire.last_at = at;
-                g_swipe.scrub.has_last = true;
-                g_swipe.scrub.last_at = at;
-                sm_suppress_hold(&g_swipe.scroll, at);
-                if (g_swipe.sliding_spaces) {
-                    g_swipe.space_gesture_note_due = true;
-                }
-            } else {
-                if (restart) {
-                    if (g_swipe.scrub_mode) {
-                        sm_scrub_reset(&g_swipe.scrub);
-                    }
-                    sm_swipe_feed_frame(at, NULL, 0u, button_down, false);
-                }
-                sm_swipe_feed_frame(at, pts, count, button_down, lifted);
-            }
-        }
-        sm_swipe_sync_scroll_reset(at);
-
-        if (g_swipe.space_gesture_note_due) {
-            g_swipe.space_gesture_note_due = false;
-            spaceman_mac_note_space_gesture();
-        }
-
-        /* Skip waking Blood for 0/1/2-finger frames (and sequences already suppressed by a
-         * pointer press before reaching 3 fingers) when no >=3-finger sequence is open in
-         * Blood's SwipeGate. Once opened (including 5+ fingers that spend Swipe.Tracker),
-         * forward every frame until an accepted lift clears `g_swipe.touching`. */
-        bool starting_forward = !g_swipe.forwarded_touch_seq;
-        bool should_forward = g_swipe.forwarded_touch_seq
-            || (count >= 3u && !g_swipe.suppressed);
-        if (!should_forward) {
-            if (g_swipe.forwarded_left_down && !g_swipe.left_button_down && !live_down) {
-                if (sm_push_touch_report(
-                        at, 0, 0, SM_TOUCH_FLAG_POINTER_RELEASED, 0u, 0u, NULL, NULL, false)) {
-                    g_swipe.forwarded_left_down = false;
-                }
+        bool touches_ok = false;
+        bool all_touches_threw = false;
+        NSSet<NSTouch *> *touches =
+            sm_swp_event_touches(ns_event, &touches_ok, &all_touches_threw);
+        if (!touches_ok) {
+            if (all_touches_threw && !g_swipe_logged_all_touches_throw) {
+                g_swipe_logged_all_touches_throw = true;
+                sm_log(
+                    "spaceman: swipes: ignoring gesture event (type %lu) whose allTouches raised "
+                    "an exception",
+                    (unsigned long)ns_event.type
+                );
             }
             return event;
         }
+        SmCollectedTouches collected;
+        bool has_trackpad_frame = sm_swp_collect_touches(touches, &collected);
+        if (collected.threw && !g_swipe_logged_position_throw) {
+            g_swipe_logged_position_throw = true;
+            sm_log(
+                "spaceman: swipes: ignoring indirect touch whose normalizedPosition raised an "
+                "exception"
+            );
+        }
+        if (!has_trackpad_frame) {
+            return event;
+        }
 
-        bool natural = sm_natural_scrolling(starting_forward || (boundary && count > 0u));
-        CGPoint loc = CGEventGetLocation(event);
-        int32_t ptr_x = sm_round_i32(loc.x);
-        int32_t ptr_y = sm_round_i32(loc.y);
-        uint8_t flags = 0u;
-        if (lifted) {
-            flags |= SM_TOUCH_FLAG_LIFTED;
-        }
-        if (live_down) {
-            flags |= SM_TOUCH_FLAG_BUTTON_DOWN;
-        }
-        if (natural) {
-            flags |= SM_TOUCH_FLAG_NATURAL_SCROLL;
-        }
-        if (identified && count > 0u) {
-            flags |= SM_TOUCH_FLAG_HAS_IDS;
-        }
-        if (sm_push_touch_report(
-                at, ptr_x, ptr_y, flags, (uint8_t)began, (uint8_t)count, pts,
-                identified ? ids : NULL, false)) {
-            g_swipe.forwarded_touch_seq = g_swipe.touching;
-            if ((starting_forward || boundary) && !live_down) {
-                g_swipe.forwarded_left_down = false;
-            }
-        }
+        double at = ns_event.timestamp;
+        bool live_down = sm_pointer_button_down();
+        sm_swipe_handle_gesture(
+            &kSmSwipeLiveIo,
+            (void *)event,
+            at,
+            collected.pts,
+            collected.ids,
+            collected.count,
+            collected.began,
+            collected.lifted,
+            collected.identified,
+            live_down
+        );
     }
 
     return event;
@@ -1707,6 +860,35 @@ uint8_t spaceman_mac_swipes_is_healthy(void) {
     return sm_swipe_is_healthy() ? 1u : 0u;
 }
 
+static void sm_swipe_reconfigure_in_place(uint8_t fingers, bool want_scrub, double threshold) {
+    if (g_swipe.scroll.fingers != fingers) {
+        sm_swp_scrub_reset(&g_swipe.scrub);
+    }
+    sm_swp_suppress_set_fingers(&g_swipe.scroll, fingers);
+    g_swipe.fire.threshold = threshold;
+    if (g_swipe.scrub_mode != want_scrub) {
+        g_swipe.scrub_mode = want_scrub;
+        sm_swp_fire_reset(&g_swipe.fire);
+        sm_swp_scrub_reset(&g_swipe.scrub);
+        sm_swp_suppress_reset(&g_swipe.scroll);
+    }
+    sm_swipe_sync_scroll_reset(0.0);
+}
+
+static void sm_swipe_init_active_state(
+    uint8_t fingers, bool want_suppress, bool want_scrub, double threshold
+) {
+    sm_swp_suppress_init(&g_swipe.scroll, fingers);
+    g_swipe.last_seen_reset_gen = g_swipe.scroll.reset_gen;
+    sm_swp_filter_reset(&g_swipe.filter);
+    sm_swp_fire_reset(&g_swipe.fire);
+    sm_swp_scrub_reset(&g_swipe.scrub);
+    g_swipe.fire.threshold = threshold;
+    g_swipe.suppress_scroll = want_suppress;
+    g_swipe.scrub_mode = want_scrub;
+    g_swipe.active = true;
+}
+
 int32_t spaceman_mac_swipes_configure(const SmSwipeConfig *config) {
     if (!sm_is_main_thread()) {
         return SM_ERR_MAIN_THREAD;
@@ -1727,18 +909,7 @@ int32_t spaceman_mac_swipes_configure(const SmSwipeConfig *config) {
     double threshold = (double)config->threshold_pct / 100.0;
 
     if (g_swipe.active && g_swipe.suppress_scroll == want_suppress && sm_swipe_is_healthy()) {
-        if (g_swipe.scroll.fingers != config->fingers) {
-            sm_scrub_reset(&g_swipe.scrub);
-        }
-        sm_suppress_set_fingers(&g_swipe.scroll, config->fingers);
-        g_swipe.fire.threshold = threshold;
-        if (g_swipe.scrub_mode != want_scrub) {
-            g_swipe.scrub_mode = want_scrub;
-            sm_fire_reset(&g_swipe.fire);
-            sm_scrub_reset(&g_swipe.scrub);
-            sm_suppress_reset(&g_swipe.scroll);
-        }
-        sm_swipe_sync_scroll_reset(0.0);
+        sm_swipe_reconfigure_in_place(config->fingers, want_scrub, threshold);
         return SM_OK;
     }
 
@@ -1749,15 +920,7 @@ int32_t spaceman_mac_swipes_configure(const SmSwipeConfig *config) {
         return SM_ERR_UNAVAILABLE;
     }
 
-    sm_suppress_init(&g_swipe.scroll, config->fingers);
-    g_swipe.last_seen_reset_gen = g_swipe.scroll.reset_gen;
-    sm_filter_reset(&g_swipe.filter);
-    sm_fire_reset(&g_swipe.fire);
-    sm_scrub_reset(&g_swipe.scrub);
-    g_swipe.fire.threshold = threshold;
-    g_swipe.suppress_scroll = want_suppress;
-    g_swipe.scrub_mode = want_scrub;
-    g_swipe.active = true;
+    sm_swipe_init_active_state(config->fingers, want_suppress, want_scrub, threshold);
 
     CGEventMask listen_mask = 0ULL;
     CGEventMask scroll_mask = 0ULL;
@@ -1792,23 +955,20 @@ int32_t spaceman_mac_swipes_configure(const SmSwipeConfig *config) {
     return SM_OK;
 }
 
-void spaceman_mac_swipes_note(uint8_t kind, double at_sec) {
-    if (!sm_is_main_thread()) {
-        return;
-    }
+static void sm_swipe_apply_note(uint8_t kind, double at_sec) {
     if (kind == SM_SWIPE_NOTE_HOLD) {
         /* Ignore delayed Hold notes older than the live synchronous mirror's last_at so a
-         * queued partial report cannot call sm_suppress_reset mid-swipe. */
+         * queued partial report cannot call sm_swp_suppress_reset mid-swipe. */
         if (g_swipe.scroll.kind == SM_TOUCH_ACTIVE && at_sec < g_swipe.scroll.active.last_at) {
             return;
         }
         if (g_swipe.scroll.kind == SM_TOUCH_SPENT && at_sec < g_swipe.scroll.spent_last_at) {
             return;
         }
-        sm_suppress_hold(&g_swipe.scroll, at_sec);
+        sm_swp_suppress_hold(&g_swipe.scroll, at_sec);
         sm_swipe_sync_scroll_reset(at_sec);
     } else if (kind == SM_SWIPE_NOTE_SCRUB_COMMIT) {
-        /* The tap callback calls sm_suppress_note_scrub_committed synchronously on every scrub
+        /* The tap callback calls sm_swp_suppress_note_scrub_committed synchronously on every scrub
          * release. Ignore delayed or duplicate notes that are already recorded, precede a newer
          * touch frame, or precede/match a scroll-suppression reset (pointer press, new 2-finger
          * gesture, cancel, or tap reset) so a stale note cannot re-arm against a newer gesture. */
@@ -1826,16 +986,23 @@ void spaceman_mac_swipes_note(uint8_t kind, double at_sec) {
         }
         sm_swipe_record_scrub_commit(at_sec);
         if (g_swipe.touching && g_swipe.last_touch_count > 0u) {
-            sm_suppress_note_scrub_committed(
+            sm_swp_suppress_note_scrub_committed(
                 &g_swipe.scroll, at_sec, g_swipe.last_touches, g_swipe.last_touch_count
             );
         } else {
-            sm_suppress_note_scrub_committed(&g_swipe.scroll, at_sec, NULL, 0u);
+            sm_swp_suppress_note_scrub_committed(&g_swipe.scroll, at_sec, NULL, 0u);
         }
     } else if (kind == SM_SWIPE_NOTE_RESET) {
-        sm_suppress_reset(&g_swipe.scroll);
+        sm_swp_suppress_reset(&g_swipe.scroll);
         sm_swipe_sync_scroll_reset(at_sec);
     }
+}
+
+void spaceman_mac_swipes_note(uint8_t kind, double at_sec) {
+    if (!sm_is_main_thread()) {
+        return;
+    }
+    sm_swipe_apply_note(kind, at_sec);
 }
 
 SM_TEST_HOOK int32_t spaceman_mac_test_swipe_tap_masks(
@@ -1859,48 +1026,361 @@ SM_TEST_HOOK int32_t spaceman_mac_test_swipe_tap_masks(
     return SM_OK;
 }
 
-SM_TEST_HOOK int32_t spaceman_mac_test_scroll_event_from_cg(
-    uint8_t pixel_units,
-    int32_t wheel1,
-    int32_t wheel2,
-    int64_t phase,
-    int64_t momentum,
-    uint32_t *out_meta,
-    uint64_t out_meta_cap,
-    double *out_dx,
-    double *out_dy
+typedef struct SmSwipeTestEnv {
+    SmBuf out;
+    uint32_t records;
+    bool natural_scroll;
+    bool fail_push;
+    bool bad_report;
+    int32_t ptr_x;
+    int32_t ptr_y;
+} SmSwipeTestEnv;
+
+static bool sm_swipe_test_push_report(
+    void *ctx, const uint8_t *buf, uint32_t len, bool priority
 ) {
-    if (out_meta == NULL || out_dx == NULL || out_dy == NULL) {
+    SmSwipeTestEnv *env = (SmSwipeTestEnv *)ctx;
+    if (buf == NULL || len < 19u || len != 19u + (uint32_t)buf[18] * 24u) {
+        env->bad_report = true;
+        return false;
+    }
+    bool accepted = !env->fail_push;
+    sm_buf_put_u8(&env->out, 1u);
+    sm_buf_put_u8(&env->out, accepted ? 1u : 0u);
+    sm_buf_put_u8(&env->out, priority ? 1u : 0u);
+    sm_buf_put_bytes(&env->out, buf, 19u);
+    env->records += 1u;
+    return accepted;
+}
+
+static void sm_swipe_test_sticky_set(void *ctx, uint32_t bits) {
+    SmSwipeTestEnv *env = (SmSwipeTestEnv *)ctx;
+    sm_buf_put_u8(&env->out, 2u);
+    sm_buf_put_u32(&env->out, bits);
+    env->records += 1u;
+}
+
+static void sm_swipe_test_note_space_gesture(void *ctx) {
+    SmSwipeTestEnv *env = (SmSwipeTestEnv *)ctx;
+    sm_buf_put_u8(&env->out, 3u);
+    env->records += 1u;
+}
+
+static void sm_swipe_test_reenable_taps(void *ctx) {
+    SmSwipeTestEnv *env = (SmSwipeTestEnv *)ctx;
+    sm_buf_put_u8(&env->out, 4u);
+    env->records += 1u;
+}
+
+static bool sm_swipe_test_natural_scrolling(void *ctx, bool sequence_start) {
+    SmSwipeTestEnv *env = (SmSwipeTestEnv *)ctx;
+    sm_buf_put_u8(&env->out, 5u);
+    sm_buf_put_u8(&env->out, sequence_start ? 1u : 0u);
+    env->records += 1u;
+    return env->natural_scroll;
+}
+
+static void sm_swipe_test_pointer_location(void *ctx, int32_t *out_x, int32_t *out_y) {
+    SmSwipeTestEnv *env = (SmSwipeTestEnv *)ctx;
+    *out_x = env->ptr_x;
+    *out_y = env->ptr_y;
+}
+
+static void sm_swipe_test_emit_snapshot(SmSwipeTestEnv *env) {
+    uint16_t bits = 0u;
+    if (g_swipe.active) { bits |= (uint16_t)(1u << 0); }
+    if (g_swipe.suppress_scroll) { bits |= (uint16_t)(1u << 1); }
+    if (g_swipe.scrub_mode) { bits |= (uint16_t)(1u << 2); }
+    if (g_swipe.left_button_down) { bits |= (uint16_t)(1u << 3); }
+    if (g_swipe.forwarded_left_down) { bits |= (uint16_t)(1u << 4); }
+    if (g_swipe.forwarded_touch_seq) { bits |= (uint16_t)(1u << 5); }
+    if (g_swipe.touching) { bits |= (uint16_t)(1u << 6); }
+    if (g_swipe.suppressed) { bits |= (uint16_t)(1u << 7); }
+    if (g_swipe.sliding_spaces) { bits |= (uint16_t)(1u << 8); }
+    if (g_swipe.space_gesture_note_due) { bits |= (uint16_t)(1u << 9); }
+    if (g_swipe.has_last_frame) { bits |= (uint16_t)(1u << 10); }
+    if (g_swipe.has_last_scroll_reset) { bits |= (uint16_t)(1u << 11); }
+    if (g_swipe.has_last_scrub_commit) { bits |= (uint16_t)(1u << 12); }
+    if (sm_swp_suppress_is_armed(&g_swipe.scroll)) { bits |= (uint16_t)(1u << 13); }
+    if (g_swipe.scroll.scrub_hold) { bits |= (uint16_t)(1u << 14); }
+    if (g_swipe.scroll.has_momentum) { bits |= (uint16_t)(1u << 15); }
+
+    uint8_t active_fired =
+        (g_swipe.scroll.kind == SM_TOUCH_ACTIVE && g_swipe.scroll.active.fired) ? 1u : 0u;
+
+    sm_buf_put_u8(&env->out, 7u);
+    sm_buf_put_u16(&env->out, bits);
+    sm_buf_put_u8(&env->out, (uint8_t)g_swipe.scroll.kind);
+    sm_buf_put_u8(&env->out, g_swipe.scroll.fingers);
+    sm_buf_put_u8(&env->out, (uint8_t)g_swipe.fire.state);
+    sm_buf_put_u8(&env->out, (uint8_t)g_swipe.scrub.state);
+    sm_buf_put_u8(&env->out, (uint8_t)g_swipe.last_touch_count);
+    sm_buf_put_u8(&env->out, active_fired);
+    sm_buf_put_u64(&env->out, g_swipe.scroll.reset_gen);
+    sm_buf_put_f64(&env->out, g_swipe.last_frame);
+    sm_buf_put_f64(&env->out, g_swipe.last_scroll_reset_at);
+    sm_buf_put_f64(&env->out, g_swipe.last_scrub_commit_at);
+    env->records += 1u;
+}
+
+SM_TEST_HOOK int32_t spaceman_mac_test_swipe_orchestration(
+    const uint8_t *ops,
+    uint64_t ops_len,
+    uint8_t *out,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (!sm_is_main_thread()) {
+        return SM_ERR_MAIN_THREAD;
+    }
+    if (out_len == NULL || (ops_len > 0u && ops == NULL) || (out_cap > 0u && out == NULL)) {
         return SM_ERR_INVALID;
     }
-    if (out_meta_cap < 4u) {
-        return SM_ERR_BUFFER_TOO_SMALL;
-    }
-    CGEventRef ev = (pixel_units != 0u)
-        ? CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2u, wheel1, wheel2)
-        : CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1u, wheel1);
-    if (ev == NULL) {
-        return SM_ERR_FAILED;
-    }
-    CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, phase);
-    CGEventSetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase, momentum);
-    SmScrollEvent parsed = sm_scroll_event_from_cg(ev);
-    CFRelease(ev);
+    *out_len = 0u;
 
-    bool consts_ok = SM_SCROLL_PHASE_BEGAN == (uint32_t)kCGScrollPhaseBegan
-        && SM_SCROLL_PHASE_CHANGED == (uint32_t)kCGScrollPhaseChanged
-        && SM_SCROLL_PHASE_ENDED == (uint32_t)kCGScrollPhaseEnded
-        && SM_SCROLL_PHASE_CANCELLED == (uint32_t)kCGScrollPhaseCancelled
-        && SM_SCROLL_PHASE_MAY_BEGIN == (uint32_t)kCGScrollPhaseMayBegin
-        && SM_MOMENTUM_NONE == (uint32_t)kCGMomentumScrollPhaseNone
-        && SM_MOMENTUM_BEGIN == (uint32_t)kCGMomentumScrollPhaseBegin
-        && SM_MOMENTUM_CONTINUE == (uint32_t)kCGMomentumScrollPhaseContinue
-        && SM_MOMENTUM_END == (uint32_t)kCGMomentumScrollPhaseEnd;
-    out_meta[0] = parsed.is_continuous ? 1u : 0u;
-    out_meta[1] = parsed.phase;
-    out_meta[2] = parsed.momentum;
-    out_meta[3] = consts_ok ? 1u : 0u;
-    *out_dx = parsed.delta_x;
-    *out_dy = parsed.delta_y;
-    return SM_OK;
+    SmReader r;
+    sm_reader_init(&r, ops, (size_t)ops_len);
+    uint32_t op_count = 0u;
+    if (!sm_read_u32(&r, &op_count)
+        || op_count > 4096u
+        || op_count > sm_reader_remaining(&r)) {
+        return SM_ERR_INVALID;
+    }
+
+    static const SmSwipeIo kTestIo = {
+        .push_report = sm_swipe_test_push_report,
+        .sticky_set = sm_swipe_test_sticky_set,
+        .note_space_gesture = sm_swipe_test_note_space_gesture,
+        .reenable_taps = sm_swipe_test_reenable_taps,
+        .natural_scrolling = sm_swipe_test_natural_scrolling,
+        .pointer_location = sm_swipe_test_pointer_location,
+    };
+
+    SmSwipeTestEnv env;
+    memset(&env, 0, sizeof(env));
+    sm_buf_init(&env.out, false);
+    env.natural_scroll = true;
+    sm_buf_put_u32(&env.out, 0u);
+
+    SmSwipeMonitor saved = g_swipe;
+    memset(&g_swipe, 0, sizeof(g_swipe));
+
+    SmTouchPt pts[SM_TOUCH_MAX_CONTACTS];
+    uint64_t ids[SM_TOUCH_MAX_CONTACTS];
+    int32_t rc = SM_ERR_INVALID;
+
+    for (uint32_t i = 0u; i < op_count; i++) {
+        uint8_t tag = 0u;
+        if (!sm_read_u8(&r, &tag)) {
+            goto done;
+        }
+        switch (tag) {
+            case 0u: {
+                bool ok = true;
+                bool want_active = sm_read_bool_ok(&r, &ok);
+                uint8_t fingers = sm_read_u8_ok(&r, &ok);
+                bool want_suppress = sm_read_bool_ok(&r, &ok);
+                bool want_scrub = sm_read_bool_ok(&r, &ok);
+                bool in_place = sm_read_bool_ok(&r, &ok);
+                double threshold = 0.0;
+                if (!ok
+                    || (fingers != 3u && fingers != 4u)
+                    || !sm_read_f64(&r, &threshold)
+                    || !isfinite(threshold)
+                    || !(threshold > 0.0)) {
+                    goto done;
+                }
+                if (!want_active) {
+                    g_swipe.active = false;
+                    g_swipe.suppress_scroll = false;
+                    sm_swipe_reset_tracking();
+                } else if (in_place
+                           && g_swipe.active
+                           && g_swipe.suppress_scroll == want_suppress) {
+                    sm_swipe_reconfigure_in_place(fingers, want_scrub, threshold);
+                } else {
+                    g_swipe.active = false;
+                    g_swipe.suppress_scroll = false;
+                    sm_swipe_reset_tracking();
+                    sm_swipe_init_active_state(fingers, want_suppress, want_scrub, threshold);
+                }
+                break;
+            }
+            case 1u: {
+                uint8_t flags = 0u;
+                int32_t px = 0;
+                int32_t py = 0;
+                if (!sm_read_u8(&r, &flags)
+                    || (flags & (uint8_t)~0x03u) != 0u
+                    || !sm_read_i32(&r, &px)
+                    || !sm_read_i32(&r, &py)) {
+                    goto done;
+                }
+                env.natural_scroll = (flags & 0x01u) != 0u;
+                env.fail_push = (flags & 0x02u) != 0u;
+                env.ptr_x = px;
+                env.ptr_y = py;
+                break;
+            }
+            case 2u: {
+                double at = 0.0;
+                uint8_t began = 0u;
+                uint8_t flags = 0u;
+                uint8_t count = 0u;
+                if (!sm_read_f64(&r, &at)
+                    || !sm_read_u8(&r, &began)
+                    || began > SM_TOUCH_MAX_CONTACTS
+                    || !sm_read_u8(&r, &flags)
+                    || (flags & (uint8_t)~0x07u) != 0u
+                    || !sm_read_u8(&r, &count)
+                    || count > SM_TOUCH_MAX_CONTACTS
+                    || began > count) {
+                    goto done;
+                }
+                for (uint8_t j = 0u; j < count; j++) {
+                    if (!sm_read_f64(&r, &pts[j].x)
+                        || !sm_read_f64(&r, &pts[j].y)
+                        || !sm_read_u64(&r, &ids[j])) {
+                        goto done;
+                    }
+                }
+                sm_swipe_handle_gesture(
+                    &kTestIo,
+                    &env,
+                    at,
+                    pts,
+                    ids,
+                    (size_t)count,
+                    (size_t)began,
+                    (flags & 0x01u) != 0u,
+                    (flags & 0x02u) != 0u,
+                    (flags & 0x04u) != 0u
+                );
+                break;
+            }
+            case 3u: {
+                double at = 0.0;
+                uint8_t flags = 0u;
+                uint8_t count = 0u;
+                if (!sm_read_f64(&r, &at)
+                    || !sm_read_u8(&r, &flags)
+                    || (flags & (uint8_t)~0x03u) != 0u
+                    || !sm_read_u8(&r, &count)
+                    || count > SM_TOUCH_MAX_CONTACTS) {
+                    goto done;
+                }
+                for (uint8_t j = 0u; j < count; j++) {
+                    if (!sm_read_f64(&r, &pts[j].x) || !sm_read_f64(&r, &pts[j].y)) {
+                        goto done;
+                    }
+                }
+                sm_swipe_feed_frame(
+                    at,
+                    count > 0u ? pts : NULL,
+                    (size_t)count,
+                    (flags & 0x01u) != 0u,
+                    (flags & 0x02u) != 0u
+                );
+                break;
+            }
+            case 4u: {
+                double at = 0.0;
+                if (!sm_read_f64(&r, &at)) {
+                    goto done;
+                }
+                sm_swipe_pointer_pressed(at);
+                break;
+            }
+            case 5u: {
+                uint8_t kind = 0u;
+                double at = 0.0;
+                if (!sm_read_u8(&r, &kind) || kind > 3u || !sm_read_f64(&r, &at)) {
+                    goto done;
+                }
+                if (kind == 0u) {
+                    sm_swipe_handle_left_down(&kTestIo, &env, at, true);
+                } else if (kind == 1u) {
+                    sm_swipe_handle_left_down(&kTestIo, &env, at, false);
+                } else if (kind == 2u) {
+                    sm_swipe_handle_left_up(&kTestIo, &env, at);
+                } else {
+                    sm_swipe_handle_other_down(&kTestIo, &env, at);
+                }
+                break;
+            }
+            case 6u: {
+                double at = 0.0;
+                if (!sm_read_f64(&r, &at)) {
+                    goto done;
+                }
+                sm_swipe_handle_tap_disabled(&kTestIo, &env, at);
+                break;
+            }
+            case 7u: {
+                double at = 0.0;
+                bool ok = true;
+                if (!sm_read_f64(&r, &at)) {
+                    goto done;
+                }
+                SmScrollEvent ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.is_continuous = sm_read_bool_ok(&r, &ok);
+                if (!ok
+                    || !sm_read_u32(&r, &ev.phase)
+                    || !sm_read_u32(&r, &ev.momentum)
+                    || !sm_read_f64(&r, &ev.delta_x)
+                    || !sm_read_f64(&r, &ev.delta_y)) {
+                    goto done;
+                }
+                bool drop = (at != 0.0) && sm_swipe_handle_scroll(at, ev);
+                sm_buf_put_u8(&env.out, 6u);
+                sm_buf_put_u8(&env.out, drop ? 1u : 0u);
+                env.records += 1u;
+                break;
+            }
+            case 8u: {
+                uint8_t kind = 0u;
+                double at = 0.0;
+                if (!sm_read_u8(&r, &kind)
+                    || kind > SM_SWIPE_NOTE_RESET
+                    || !sm_read_f64(&r, &at)) {
+                    goto done;
+                }
+                sm_swipe_apply_note(kind, at);
+                break;
+            }
+            case 9u:
+                sm_swipe_test_emit_snapshot(&env);
+                break;
+            default:
+                goto done;
+        }
+    }
+
+    if (sm_reader_remaining(&r) != 0u) {
+        goto done;
+    }
+    if (env.bad_report || env.out.oom) {
+        rc = SM_ERR_FAILED;
+        goto done;
+    }
+    sm_buf_patch_u32(&env.out, 0u, env.records);
+    *out_len = (uint64_t)env.out.len;
+    if ((uint64_t)env.out.len > out_cap) {
+        rc = SM_ERR_BUFFER_TOO_SMALL;
+        goto done;
+    }
+    if (env.out.len > 0u) {
+        if (out == NULL) {
+            rc = SM_ERR_INVALID;
+            goto done;
+        }
+        memcpy(out, env.out.data, env.out.len);
+    }
+    rc = SM_OK;
+
+done:
+    g_swipe = saved;
+    sm_buf_free(&env.out);
+    return rc;
 }

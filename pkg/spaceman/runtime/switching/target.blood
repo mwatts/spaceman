@@ -22,8 +22,7 @@ priv fn switch_target(
         let had_choice = focus_tracker_empty_choice(runtime.focus).is_some()
         note_workspace_choice(mut runtime, workspace, outputs, move prior)
         if focus_tracker_empty_choice(runtime.focus).is_some() != had_choice {
-            let visible = visible_workspaces(runtime, outputs)
-            status.menu = workspace_menu(runtime, visible.view_of(), outputs)
+            refresh_status_focus(mut status, runtime, outputs)
         }
         return status
     }
@@ -45,8 +44,7 @@ priv fn switch_target(
                 origin,
             )?
             if switching_settle_target_focus(mut runtime, workspace, window, outputs)? {
-                let visible = visible_workspaces(runtime, outputs)
-                switched.menu = workspace_menu(runtime, visible.view_of(), outputs)
+                refresh_status_focus(mut switched, runtime, outputs)
             }
             switched
         }
@@ -58,14 +56,8 @@ priv fn switch_target(
         .Ok(status) => status
         .Err(error) => {
             runtime.workspaces.restore_focus_intent(workspace, intent)
-            let saved: std.Result<(), Error> = try {
-                persist_workspace_state_if_changed(mut runtime)?
-                .Ok(())
-            } catch {
-                persist_error => .Err(persist_error)
-            }
-            match saved {
-                .Ok(_) | .Err(_) => {}
+            if (try persist_workspace_state_if_changed(mut runtime)) is .Err(persist_failure) {
+                Backend.log("switch-target: could not persist workspace state: ${persist_failure.to_str()}")
             }
             fail error
         }

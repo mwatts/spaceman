@@ -15,6 +15,8 @@ pub struct StickyFlags {
     pub displays_changed: bool = false
     pub swipe_tap_disabled: bool = false
     pub session_locked: bool = false
+    pub power_off: bool = false
+    pub space_gesture: bool = false
 }
 
 pub fn StickyFlags.from_bits(bits: u32) -> StickyFlags {
@@ -29,6 +31,8 @@ pub fn StickyFlags.from_bits(bits: u32) -> StickyFlags {
         displays_changed: (bits & SM_STICKY_DISPLAYS_CHANGED) != 0
         swipe_tap_disabled: (bits & SM_STICKY_SWIPE_TAP_DISABLED) != 0
         session_locked: (bits & SM_STICKY_SESSION_LOCKED) != 0
+        power_off: (bits & SM_STICKY_POWER_OFF) != 0
+        space_gesture: (bits & SM_STICKY_SPACE_GESTURE) != 0
     }
 }
 
@@ -43,14 +47,8 @@ pub fn StickyFlags.is_empty(flags: StickyFlags) -> bool {
         && !flags.displays_changed
         && !flags.swipe_tap_disabled
         && !flags.session_locked
-}
-
-/// One normalized trackpad contact inside a `TouchSample`.
-@derive(Copy, Show)
-pub struct TouchContact {
-    pub x: f64
-    pub y: f64
-    pub id_hash: u64
+        && !flags.power_off
+        && !flags.space_gesture
 }
 
 /// One gesture or pointer-button sample delivered by the listen-only swipe tap (`mac/swipes.m`).
@@ -128,13 +126,13 @@ priv fn events_decode_batch(
     let malformed: u32 = 0u32
     let events = Vec.new<HostEvent>()
     while at < data.len() {
-        if data.len() - at < 8u64 {
+        if data.len() - at < SM_EVENT_HEADER_SIZE {
             malformed = std.u32.saturating_add(malformed, 1u32)
             break
         }
         let kind = std.bytes.load_u16_le(data, at)
         let len = std.bytes.load_u32_le(data, at + 4u64).to_u64()
-        let start = at + 8u64
+        let start = at + SM_EVENT_HEADER_SIZE
         if len > data.len() - start {
             malformed = std.u32.saturating_add(malformed, 1u32)
             break
@@ -237,7 +235,7 @@ priv fn events_decode_touch(
     let flags = wire_read_u8(payload, mut cursor)?
     let began = wire_read_u8(payload, mut cursor)?.to_u64()
     let count = wire_read_u8(payload, mut cursor)?.to_u64()
-    if count > spaceman.MAX_TOUCH_CONTACTS {
+    if count > SM_TOUCH_MAX_CONTACTS || count > spaceman.MAX_TOUCH_CONTACTS {
         fail Error.wire("touch report contact count $count exceeds limit")
     }
     let has_ids = (flags & SM_TOUCH_FLAG_HAS_IDS) != 0
@@ -255,7 +253,7 @@ priv fn events_decode_touch(
     let lift: spaceman.TouchLift = if (flags & SM_TOUCH_FLAG_LIFTED) != 0 {
         .Lifted
     } else {
-        .None
+        .Steady
     }
     let report = spaceman.TouchReport.new(positions, began, lift, identities)
     TouchSample {

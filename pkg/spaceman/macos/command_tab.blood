@@ -13,48 +13,42 @@ namespace spaceman.macos
 pub const COMMAND_TAB_WATCHDOG_FLAG: str = "--symbolic-hotkey-watchdog"
 /// Test-only watchdog flag that writes `restored\n` to a file instead of calling SkyLight.
 pub const COMMAND_TAB_DRY_RUN_FLAG: str = "--dry-run-record"
-/// Marker filename stored at mode `0600` inside Application Support while Spaceman owns Command-Tab.
-pub const COMMAND_TAB_MARKER_FILE: str = "command-tab.json"
-/// WindowServer symbolic hotkey ID for the Dock's Command-Tab.
-pub const COMMAND_TAB_SYMBOLIC_FORWARD: u32 = 1u32
-/// WindowServer symbolic hotkey ID for the Dock's Command-Shift-Tab.
-pub const COMMAND_TAB_SYMBOLIC_BACKWARD: u32 = 2u32
 /// Sentinel virtual key code representing an unmapped switcher letter key.
 pub const COMMAND_TAB_KEY_NONE: u16 = 0xFFFFu16
 /// Maximum marker path byte length leaving room for `.tmp.<pid>.XXXXXX` inside Darwin `PATH_MAX`.
 priv const COMMAND_TAB_MAX_PATH_BYTES: u64 = 983u64
 
 // Native return codes from `spaceman_mac_command_tab_arm`.
-priv const COMMAND_TAB_STATUS_ARMED: i32 = 0i32
-priv const COMMAND_TAB_STATUS_ALREADY_DISABLED: i32 = 1i32
+priv const SM_COMMAND_TAB_ARMED: i32 = 0i32
+priv const SM_COMMAND_TAB_ALREADY_DISABLED: i32 = 1i32
 
 // `SM_EVENT_COMMAND_TAB` (kind 11) sub-kinds (`u8 sub, u8 arg`, 2 bytes, no SMW1 header).
-priv const COMMAND_TAB_SUB_FORWARD: u8 = 1u8
-priv const COMMAND_TAB_SUB_BACKWARD: u8 = 2u8
-priv const COMMAND_TAB_SUB_KEY: u8 = 3u8
-priv const COMMAND_TAB_SUB_WORKSPACE: u8 = 4u8
-priv const COMMAND_TAB_SUB_COMMAND_UP: u8 = 5u8
-priv const COMMAND_TAB_SUB_TAP_DISABLED: u8 = 6u8
+priv const SM_COMMAND_TAB_SUB_FORWARD: u8 = 1u8
+priv const SM_COMMAND_TAB_SUB_BACKWARD: u8 = 2u8
+priv const SM_COMMAND_TAB_SUB_KEY: u8 = 3u8
+priv const SM_COMMAND_TAB_SUB_WORKSPACE: u8 = 4u8
+priv const SM_COMMAND_TAB_SUB_COMMAND_UP: u8 = 5u8
+priv const SM_COMMAND_TAB_SUB_TAP_DISABLED: u8 = 6u8
 
 // `SM_COMMAND_TAB_SUB_KEY` argument tags.
-priv const SWITCHER_KEY_TAB_FORWARD: u8 = 1u8
-priv const SWITCHER_KEY_TAB_BACKWARD: u8 = 2u8
-priv const SWITCHER_KEY_ESCAPE: u8 = 3u8
-priv const SWITCHER_KEY_GRAVE_FORWARD: u8 = 4u8
-priv const SWITCHER_KEY_GRAVE_BACKWARD: u8 = 5u8
-priv const SWITCHER_KEY_THIS_DESK: u8 = 6u8
-priv const SWITCHER_KEY_FLOAT: u8 = 7u8
-priv const SWITCHER_KEY_LEFT: u8 = 8u8
-priv const SWITCHER_KEY_RIGHT: u8 = 9u8
-priv const SWITCHER_KEY_UP: u8 = 10u8
-priv const SWITCHER_KEY_DOWN: u8 = 11u8
-priv const SWITCHER_KEY_BRING: u8 = 12u8
-priv const SWITCHER_KEY_QUIT: u8 = 13u8
-priv const SWITCHER_KEY_HIDE: u8 = 14u8
+priv const SM_SWITCHER_KEY_TAB_FORWARD: u8 = 1u8
+priv const SM_SWITCHER_KEY_TAB_BACKWARD: u8 = 2u8
+priv const SM_SWITCHER_KEY_ESCAPE: u8 = 3u8
+priv const SM_SWITCHER_KEY_GRAVE_FORWARD: u8 = 4u8
+priv const SM_SWITCHER_KEY_GRAVE_BACKWARD: u8 = 5u8
+priv const SM_SWITCHER_KEY_THIS_DESK: u8 = 6u8
+priv const SM_SWITCHER_KEY_FLOAT: u8 = 7u8
+priv const SM_SWITCHER_KEY_LEFT: u8 = 8u8
+priv const SM_SWITCHER_KEY_RIGHT: u8 = 9u8
+priv const SM_SWITCHER_KEY_UP: u8 = 10u8
+priv const SM_SWITCHER_KEY_DOWN: u8 = 11u8
+priv const SM_SWITCHER_KEY_BRING: u8 = 12u8
+priv const SM_SWITCHER_KEY_QUIT: u8 = 13u8
+priv const SM_SWITCHER_KEY_HIDE: u8 = 14u8
 
 // `SM_COMMAND_TAB_SUB_TAP_DISABLED` argument tags.
-priv const COMMAND_TAB_DISABLE_TIMEOUT: u8 = 0u8
-priv const COMMAND_TAB_DISABLE_USER: u8 = 1u8
+priv const SM_COMMAND_TAB_DISABLE_TIMEOUT: u8 = 0u8
+priv const SM_COMMAND_TAB_DISABLE_USER: u8 = 1u8
 
 /// Whether the scoped HID `CGEventTap` was created when arming Command-Tab.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -188,7 +182,7 @@ pub fn CommandTab.validate_marker_path(path: str) fails { Error } {
     if !path.starts_with("/") || path.ends_with("/") {
         fail Error.new(.Invalid, "command-tab path must be an absolute file path")
     }
-    if std.text.contains(path, "\u{0000}") {
+    if path.contains("\u{0000}") {
         fail Error.new(.Invalid, "command-tab path must not contain NUL bytes")
     }
 }
@@ -196,33 +190,27 @@ pub fn CommandTab.validate_marker_path(path: str) fails { Error } {
 /// Parses `args` starting with `--symbolic-hotkey-watchdog <marker_path> [--dry-run-record <path>]`.
 pub fn CommandTab.parse_watchdog_args(
     args: [str],
-) -> std.Result<CommandTab.WatchdogOptions, str> {
+) -> CommandTab.WatchdogOptions fails { Error } {
     if args.is_empty() || args[0u64] != COMMAND_TAB_WATCHDOG_FLAG {
-        return .Err("expected --symbolic-hotkey-watchdog")
+        fail Error.new(.Invalid, "expected --symbolic-hotkey-watchdog")
     }
     if args.len() < 2u64 {
-        return .Err("--symbolic-hotkey-watchdog requires a marker path")
+        fail Error.new(.Invalid, "--symbolic-hotkey-watchdog requires a marker path")
     }
     let marker_path = args[1u64].clone()
-    match try CommandTab.validate_marker_path(marker_path) {
-        .Ok(_) => {}
-        .Err(error) => return .Err(error.message.clone())
-    }
+    CommandTab.validate_marker_path(marker_path)?
     if args.len() == 2u64 {
-        return .Ok(CommandTab.WatchdogOptions { marker_path, dry_run_record: .None })
+        return CommandTab.WatchdogOptions { marker_path, dry_run_record: .None }
     }
     if args.len() == 4u64 && args[2u64] == COMMAND_TAB_DRY_RUN_FLAG {
         let record_path = args[3u64].clone()
-        match try CommandTab.validate_marker_path(record_path) {
-            .Ok(_) => {}
-            .Err(error) => return .Err(error.message.clone())
-        }
-        return .Ok(CommandTab.WatchdogOptions {
+        CommandTab.validate_marker_path(record_path)?
+        return CommandTab.WatchdogOptions {
             marker_path
             dry_run_record: .Some(record_path)
-        })
+        }
     }
-    .Err("usage: --symbolic-hotkey-watchdog <marker_path> [--dry-run-record <path>]")
+    fail Error.new(.Invalid, "usage: --symbolic-hotkey-watchdog <marker_path> [--dry-run-record <path>]")
 }
 
 /// Decodes the status and out-parameters returned by `spaceman_mac_command_tab_arm`.
@@ -231,13 +219,13 @@ pub fn CommandTab.decode_arm_result(
     watchdog_pid: u32,
     tap_ready: u8,
 ) -> CommandTab.ArmOutcome fails { Error } {
-    if status == COMMAND_TAB_STATUS_ARMED {
+    if status == SM_COMMAND_TAB_ARMED {
         if watchdog_pid == 0u32 {
             fail Error.new(.Failed, "command_tab_arm returned an empty watchdog pid")
         }
         let tap: CommandTab.TapState = if tap_ready != 0u8 { .Ready } else { .Unavailable }
         .Armed { watchdog_pid, tap }
-    } else if status == COMMAND_TAB_STATUS_ALREADY_DISABLED {
+    } else if status == SM_COMMAND_TAB_ALREADY_DISABLED {
         .AlreadyDisabled
     } else if status == SM_ERR_UNAVAILABLE {
         .Unavailable
@@ -280,33 +268,33 @@ pub fn CommandTab.decode_recovery_result(
 // ---------------------------------------------------------------------------
 
 priv fn CommandTab.decode_key_tag(tag: u8) -> CommandTab.Key fails { Error } {
-    if tag == SWITCHER_KEY_TAB_FORWARD {
+    if tag == SM_SWITCHER_KEY_TAB_FORWARD {
         .Tab { direction: .Forward }
-    } else if tag == SWITCHER_KEY_TAB_BACKWARD {
+    } else if tag == SM_SWITCHER_KEY_TAB_BACKWARD {
         .Tab { direction: .Backward }
-    } else if tag == SWITCHER_KEY_ESCAPE {
+    } else if tag == SM_SWITCHER_KEY_ESCAPE {
         .Escape
-    } else if tag == SWITCHER_KEY_GRAVE_FORWARD {
+    } else if tag == SM_SWITCHER_KEY_GRAVE_FORWARD {
         .Grave { direction: .Forward }
-    } else if tag == SWITCHER_KEY_GRAVE_BACKWARD {
+    } else if tag == SM_SWITCHER_KEY_GRAVE_BACKWARD {
         .Grave { direction: .Backward }
-    } else if tag == SWITCHER_KEY_THIS_DESK {
+    } else if tag == SM_SWITCHER_KEY_THIS_DESK {
         .ThisDesk
-    } else if tag == SWITCHER_KEY_FLOAT {
+    } else if tag == SM_SWITCHER_KEY_FLOAT {
         .Float
-    } else if tag == SWITCHER_KEY_LEFT {
+    } else if tag == SM_SWITCHER_KEY_LEFT {
         .Left
-    } else if tag == SWITCHER_KEY_RIGHT {
+    } else if tag == SM_SWITCHER_KEY_RIGHT {
         .Right
-    } else if tag == SWITCHER_KEY_UP {
+    } else if tag == SM_SWITCHER_KEY_UP {
         .Up
-    } else if tag == SWITCHER_KEY_DOWN {
+    } else if tag == SM_SWITCHER_KEY_DOWN {
         .Down
-    } else if tag == SWITCHER_KEY_BRING {
+    } else if tag == SM_SWITCHER_KEY_BRING {
         .Bring
-    } else if tag == SWITCHER_KEY_QUIT {
+    } else if tag == SM_SWITCHER_KEY_QUIT {
         .Quit
-    } else if tag == SWITCHER_KEY_HIDE {
+    } else if tag == SM_SWITCHER_KEY_HIDE {
         .Hide
     } else {
         fail Error.wire("unknown command-tab switcher key tag $tag")
@@ -323,33 +311,33 @@ pub fn CommandTab.decode_event(payload: [u8]) -> CommandTab.Event fails { Error 
     let argument = wire_read_u8(payload, mut cursor)?
     wire_expect_end(payload, cursor)?
 
-    if sub == COMMAND_TAB_SUB_FORWARD {
+    if sub == SM_COMMAND_TAB_SUB_FORWARD {
         if argument != 0u8 {
             fail Error.wire("unexpected argument $argument on command-tab forward event")
         }
         .Forward
-    } else if sub == COMMAND_TAB_SUB_BACKWARD {
+    } else if sub == SM_COMMAND_TAB_SUB_BACKWARD {
         if argument != 0u8 {
             fail Error.wire("unexpected argument $argument on command-tab backward event")
         }
         .Backward
-    } else if sub == COMMAND_TAB_SUB_KEY {
+    } else if sub == SM_COMMAND_TAB_SUB_KEY {
         let key = CommandTab.decode_key_tag(argument)?
         .Key { key }
-    } else if sub == COMMAND_TAB_SUB_WORKSPACE {
+    } else if sub == SM_COMMAND_TAB_SUB_WORKSPACE {
         if argument < 1u8 || argument > 9u8 {
             fail Error.wire("command-tab workspace key $argument outside 1..=9")
         }
         .Key { key: .Workspace { number: argument } }
-    } else if sub == COMMAND_TAB_SUB_COMMAND_UP {
+    } else if sub == SM_COMMAND_TAB_SUB_COMMAND_UP {
         if argument != 0u8 {
             fail Error.wire("unexpected argument $argument on command-tab command-up event")
         }
         .CommandUp
-    } else if sub == COMMAND_TAB_SUB_TAP_DISABLED {
-        if argument == COMMAND_TAB_DISABLE_TIMEOUT {
+    } else if sub == SM_COMMAND_TAB_SUB_TAP_DISABLED {
+        if argument == SM_COMMAND_TAB_DISABLE_TIMEOUT {
             .TapDisabled { reason: .Timeout }
-        } else if argument == COMMAND_TAB_DISABLE_USER {
+        } else if argument == SM_COMMAND_TAB_DISABLE_USER {
             .TapDisabled { reason: .UserInput }
         } else {
             fail Error.wire("unknown command-tab tap-disabled reason $argument")
@@ -435,7 +423,7 @@ pub fn CommandTab.LetterKeys.quit_key(keys: CommandTab.LetterKeys) -> Option<u16
 }
 
 /// Exports the 9 raw `u16` slots (`grave, d, f, h, j, k, l, m, q`) with `0xFFFF` for unmapped.
-pub fn CommandTab.LetterKeys.to_raw(keys: CommandTab.LetterKeys) -> [u16; 9] {
+pub fn CommandTab.LetterKeys.raw(keys: CommandTab.LetterKeys) -> [u16; 9] {
     [
         keys.grave,
         keys.this_desk,
@@ -619,7 +607,7 @@ pub fn SymbolicGuard.note_disarmed(mut guard: SymbolicGuard) {
 pub fn SymbolicGuard.note_tap(mut guard: SymbolicGuard, toggle: spaceman.ToggleState) {
     match guard.state {
         .Armed { watchdog_pid, tap, tap_enabled: _ } => {
-            guard.state = .Armed { watchdog_pid, tap, tap_enabled: toggle.is_on() }
+            guard.state = .Armed { watchdog_pid, tap, tap_enabled: toggle is .On }
         }
         .Disarmed | .AlreadyDisabled | .Unavailable => {}
     }
