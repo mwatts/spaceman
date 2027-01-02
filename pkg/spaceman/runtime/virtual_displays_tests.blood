@@ -420,3 +420,105 @@ monitor = "Unplugged Monitor"
         assert code_frame.contains_center(test_frame_of(offline_win))
     }
 }
+
+test "virtual_display: global recent focus crosses sibling slices with the same workspace number" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let config = test_parse_config("""
+version = 1
+[settings]
+per_display_workspaces = true
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+[settings.displays."UW-UUID#3"]
+name = "Reference"
+""")
+        let outputs = virtual_ultrawide_raw().apply_virtual_splits(config)
+        let runtime = test_runtime_with_config(config)
+        runtime.note_outputs(outputs)
+        let main = spaceman.WorkspaceId.one()
+        let right = resolve_workspace_on_display(runtime, main, "Reference", outputs)?
+        let before = visible_workspaces(runtime, outputs)
+        assert before.len() == 3
+        assert right != main
+        assert right.number() == main.number()
+
+        let editor = test_window(1)
+        let docs = test_window(2)
+        test_bind(mut runtime, main, editor)
+        test_bind(mut runtime, right, docs)
+        Backend.TestControl.set_frame(editor, outputs.main().frame)
+        Backend.TestControl.set_frame(docs, outputs.displays()[2].frame)
+        Backend.TestControl.set_focused(.Some(editor))
+        Backend.TestControl.set_frontmost(.Some(editor.app))
+        note_mru_focus(mut runtime, docs)
+        note_mru_focus(mut runtime, editor)
+        for (window, workspace) in [(docs, right), (editor, main)] {
+            let status = focus_recent_global(mut runtime, outputs.clone())?
+            assert status.failed == 0
+            assert test_focused() == .Some(window)
+            assert focus_tracker_history(runtime.focus).current == .Some(workspace)
+            assert visible_workspaces(runtime, outputs) == before
+        }
+    }
+}
+
+test "virtual_display: fullscreen cap reload fills only the padded center slice" {
+    provide { Backend.Memory } {
+        Backend.TestControl.reset_state()
+        let source = """
+version = 1
+[settings]
+per_display_workspaces = true
+single_window_max_width = 2458
+[settings.displays."UW-UUID"]
+splits = [1, 2, 1]
+split_main = 2
+[settings.displays."UW-UUID#2".gaps]
+left = 40
+right = 60
+"""
+        let config = test_parse_config(source)
+        let outputs = virtual_ultrawide_raw().apply_virtual_splits(config)
+        let runtime = test_runtime_with_config(config)
+        let editor = test_window(1)
+        let chat = test_window(2)
+        let center = outputs.main().frame
+        let left = outputs.displays()[0].frame
+        fake_update_state { mut s =>
+            s.honors_tolerance = true
+            s.focused = .Some(editor)
+            s.frontmost = .Some(editor.app)
+            s.frames.insert(editor, center)
+            s.frames.insert(chat, left)
+            s.observation = .Some(test_observation_for_windows(
+                "com.example.Test",
+                editor,
+                [(editor, center), (chat, left)],
+            ))
+        }
+        let initial = test_run_action(mut runtime, .Retile, outputs.clone()).ok().get()?
+        assert initial.failed == 0
+        // A two-point difference needs an exact write when the Lab changes.
+        let capped = test_rect(1321, 25, 2458, 1415)
+        assert test_frame_of(editor) == capped
+        let status = toggle_fullscreen_layout(mut runtime, outputs.clone())?
+        assert status.failed == 0
+        assert test_frame_of(editor) == capped
+
+        runtime.replace_config(test_parse_config("$source\n[labs]\nfullscreen_ignores_caps = true\n"))
+        let reloaded = test_run_action(mut runtime, .Retile, outputs.clone()).ok().get()?
+        assert reloaded.failed == 0
+        assert test_frame_of(editor) == test_rect(1320, 25, 2460, 1415)
+        assert test_frame_of(chat) == left
+        let restored = toggle_fullscreen_layout(mut runtime, outputs.clone())?
+        assert restored.failed == 0
+        assert test_frame_of(editor) == capped
+        assert test_frame_of(chat) == left
+        let expanded = toggle_fullscreen_layout(mut runtime, outputs)?
+        assert expanded.failed == 0
+        assert test_frame_of(editor) == test_rect(1320, 25, 2460, 1415)
+        assert test_frame_of(chat) == left
+    }
+}

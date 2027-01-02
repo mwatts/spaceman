@@ -401,6 +401,13 @@ priv fn toggle_fullscreen_with(
         runtime.fullscreen_left_at.insert(workspace, Backend.now())
     }
     focus_tracker_settle_fullscreen(mut runtime.focus, workspace)
+    // Switching between capped and uncapped frames can move an edge by less than the tolerance.
+    let spacing = runtime.config.spacing()
+    if runtime.config.labs().fullscreen_ignores_caps
+        && (spacing.single_window_max_width > 0 || spacing.single_window_max_height > 0)
+    {
+        let _ = runtime.exact_spacing_workspaces.insert(workspace)
+    }
     let status = commands_relayout_persist(mut runtime, workspace, outputs)?
     status.hud = .Some(hud_for(runtime, workspace, .Fullscreen { enabled }, .None, outputs))
     status
