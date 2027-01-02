@@ -270,6 +270,52 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   backoff; only `.Changed` calls `agent_clear_focus_cues` (Mission Control still clears cues on its
   own path), so held three- or four-finger swipes no longer blink the focus border or inactive
   display dimming.
+- **Upstream `c5340e52` (`#1101`, fixing `#1098`):** adds `desktop_application` and `focus_desktop`
+  across `Backend`, `Platform`, and `focus.m` (`spaceman_mac_desktop_app`,
+  `spaceman_mac_focus_desktop`), plus `FallbackEmptyPolicy` on `focus_requests_focus_fallback`. When
+  closing the last visible window on a workspace (same-app close, cross-app quit, or delayed
+  window report after a `focused = .None` exit cycle) leaves no fallback window and focus landed on
+  a parked window, Spaceman hands the keyboard to Finder's desktop (`AXFrontmost = true` and
+  `activateWithOptions:0`, with no window opened or raised) so typing does not reach the hidden
+  window. Blood tightenings over `#1101`: reuses Blood's existing non-empty-snapshot cross-app quit
+  and `DepartureGuard` exit guards (omitting `#1101`'s `note_closed_focus` / `input_since_or` check,
+  so Blood still guards when `recent_input` is `.None` and holds a lingering exited app's delayed
+  handoff even if input arrived before the parked window was reported); prefers an eligible
+  foreign-homed pinned float visibly standing on the emptied workspace before focusing Finder;
+  records `focus_tracker_note_focus_at` on handoff so a prior close-button click is not attributed
+  to another display; skips early when `desktop_application()` is `.None` or `finder_pid ==
+  holder.pid`; also skips
+  when Finder owns a hidden Scratchpad window (in addition to parked, tiled, floating, and pinned
+  windows); fails closed on `AXWindows` errors and checks
+  `CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements)` (never
+  reading `kCGWindowName`) to block when Finder owns a visible-alpha layer-0 window at least
+  `100x100` pt on any Space (failing closed on non-finite/negative alpha or bounds, while ignoring
+  idle Finder helper surfaces such as `64x64` and menu-bar strips); and re-checks both
+  `spaceman_mac_focused_window == holder` (including `launched_at`) and
+  that Finder is still neither hidden nor terminated before activating. Remaining limits: skipped
+  when Finder is hidden, terminated, or has a window open; switching to an empty workspace,
+  `move-window`, and `Cmd+M`/`Cmd+H` remain unchanged.
+- **Upstream `88008132` (`#1107`, fixing `#1105`):** adds the 9th active Lab, `[labs]
+  fullscreen_ignores_caps` (off by default; `LabFeature.FullscreenIgnoresCaps`, shown as
+  `Fullscreen ignores size caps` under Settings > Labs > Window tools with deep-link slug
+  `fullscreen-ignores-caps`, editable via `spaceman config get|set|reset
+  labs.fullscreen_ignores_caps`, and documented in `config.example.toml`). When enabled,
+  `fullscreen_frame` returns `settings.usable()` (keeping outer/per-edge and per-display padding)
+  instead of `settings.single()` across all seven Fullscreen Layout frame sites: `project_deck`,
+  `navigation_tiles_for`, `focus_window_frame`, `apply_gesture_preview`, abandoned-gesture restore
+  while the mouse button is held, cross-display `.Monocle` drag outlines, and `.Monocle` Ghost
+  Slots with zero bound tiles; leaving Fullscreen Layout or turning the Lab off caps lone windows
+  and stacks again,
+  and `WorkspaceRuntime.replace_config` calls `mark_all_exact_spacing` when the switch changes.
+  Blood tightening over `#1107`: toggling `fullscreen_ignores_caps` in Settings > Labs queues
+  `UiAction.Retile` (matching `SetSpacing`, ignored while paused) so the active layout updates
+  immediately instead of waiting for the next fallback refresh. Root CLI help is unchanged; against
+  the frozen `0.3.11` oracle, `apps/spaceman-dev/cli/compare.blood` allowlists the 5 directly
+  affected `parity-cli` cases (`root_help_config`, `config_help_long`, `config_no_sub`,
+  `config_unknown_sub`, and `config_get_retired_lab`, bringing `CLI_ALLOWED_NON_EXACT` from 3 to 8)
+  via strict single-occurrence `CliByteDelta` checks so every other byte remains exact. Opted-in
+  users downgrading to Rust `0.3.11` must remove `fullscreen_ignores_caps` from `[labs]` (or turn
+  the switch off in Settings > Labs before downgrading).
 - **Second-and-later tiled window recall under a first-window route rule:** when an app has a default
   first-window `route` rule, the first tiled window follows the rule and subsequent tiled windows
   already matched by recall return to their remembered enabled, in-scope workspace (`.Inferred`).
@@ -581,7 +627,9 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   Settings > General. `config.toml` and the CLI stay strictly `stable` | `dev` for backward
   compatibility (never adding or writing `beta` to `config.toml`); `beta`-stamped builds stay on
   `beta` unless a version-matched mode-`0600` `updates/beta-channel-override` marker
-  (`<stable|dev>\t<beta_version>\n`, written in Settings and cleared on cross-channel apply)
+  (`<stable|dev>\t<beta_version>\n`, updated in Settings or via `spaceman config set` /
+  `reset update_channel` on a `beta`-stamped `anomaly.spaceman` bundle editing the active
+  Application Support `config.toml`, and cleared on cross-channel apply)
   matches an explicit `settings.update_channel`, so leftover Rust channel settings are ignored.
   Cross-channel switches require explicit confirmation, while `stable`- and `dev`-stamped builds
   follow `config.update_channel()` (default `stable`). Helper subprocesses forward
@@ -659,3 +707,17 @@ The following deliberate post-oracle alignments and bug fixes are kept intention
   combined with `--slot` or `--window` in both `parse_command` and `WorkspaceRuntime`). Blood-only:
   no `capabilities` field is added to `ctl status`, zero `config.toml` changes, and `root_usage` /
   `root_help` stay unchanged (only `COMMAND_USAGE` and `ctl_help` are extended).
+- **Global last-used-window toggle `focus recent --global` (`#1099`):** adds `spaceman ctl focus
+  recent --global` (plus `[shortcuts.bindings]` support and an unbound `Last used window (all
+  workspaces)` row in Settings > Shortcuts right after `Last used window`, with no default chord) to
+  toggle between the two most recently focused managed windows across all enabled, in-scope
+  workspaces and displays (reusing `WindowMru`, `focus_target_tile_from` for visible and pinned
+  windows, and `switch_target` for hidden workspaces; jumping to the most recent live MRU entry when
+  no visible managed window is focused, such as on an empty workspace, and probing MRU entries
+  lazily while skipping hidden workspaces whose switch already failed in the same call). Intentionally
+  omitted from `is_user_switch_input` so same-workspace focus failures do not show a workspace-switch
+  HUD toast. Blood-only: zero
+  `config.toml` schema changes, and `root_usage` / `root_help` / `config_help` stay unchanged (only
+  the `control` and `shortcuts` `COMMAND_USAGE` constants and `ctl_help` are extended). Users who
+  bind `focus recent --global` and later
+  downgrade to Rust `0.3.11` must remove that binding from `[shortcuts.bindings]`.

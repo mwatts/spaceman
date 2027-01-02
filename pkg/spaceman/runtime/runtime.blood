@@ -261,6 +261,7 @@ pub fn WorkspaceRuntime.replace_config(
         || config.layout() != runtime.config.layout()
         || config.display_layouts() != runtime.config.display_layouts()
         || config.display_names() != runtime.config.display_names()
+        || config.labs().fullscreen_ignores_caps != runtime.config.labs().fullscreen_ignores_caps
     {
         mark_all_exact_spacing(mut runtime)
     }
@@ -602,6 +603,7 @@ priv fn WorkspaceRuntime.execute_action(
         .CycleFocus => cycle_focus(mut runtime, move outputs)?
         .CycleFocusPrevious => cycle_focus_previous(mut runtime, move outputs)?
         .FocusRecent => focus_recent(mut runtime, move outputs)?
+        .FocusRecentGlobal => focus_recent_global(mut runtime, move outputs)?
         .Focus(direction) => focus_relative(mut runtime, direction, move outputs)?
         .Reorder(direction) => reorder_focused(mut runtime, direction, move outputs)?
         .ToggleLayout => toggle_layout(mut runtime, move outputs)?
@@ -828,7 +830,10 @@ priv fn navigation_tiles_for(
     for resolved in visible {
         let settings = layout_settings(runtime, resolved.output)
         let placements = runtime.workspaces.engine(resolved.workspace).placements(settings)
-        runtime.workspaces.deck(resolved.workspace).place(mut placements, settings.single())
+        runtime.workspaces.deck(resolved.workspace).place(
+            mut placements,
+            fullscreen_frame(runtime, settings),
+        )
         let display: Option<spaceman.Rect> = .Some(settings.usable())
         for placement in placements {
             if placement.window is .Some(window) {
